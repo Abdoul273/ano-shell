@@ -52,6 +52,8 @@ depends=(
     'fastfetch'
     'nautilus'
     'sushi'
+    'ntfs-3g'
+    'udisks2'
     'fish'
     'starship'
     'eza'

@@ -52,6 +52,9 @@ fi
 if [[ -L /usr/local/bin/onde-cli ]] && [[ "$(readlink -f /usr/local/bin/onde-cli)" == "$HOME/.local/share/ano-shell/onde-cli/onde-cli" ]]; then
     sudo rm -f /usr/local/bin/onde-cli 2>/dev/null || true
 fi
+if [[ -L /usr/local/bin/monter-volume-windows ]] && [[ "$(readlink -f /usr/local/bin/monter-volume-windows)" == "$HOME/.local/bin/monter-volume-windows" ]]; then
+    sudo rm -f /usr/local/bin/monter-volume-windows 2>/dev/null || true
+fi
 
 echo "==> $(t "Retrait des fichiers utilisateur Ano Shell" "Removing Ano Shell user files")"
 rm -rf "$HOME/.config/quickshell/ano-shell"

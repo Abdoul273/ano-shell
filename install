@@ -233,7 +233,7 @@ install_system_packages() {
         cmake ninja pkgconf qt6-base qt6-declarative qt6-wayland qt6-svg
         qt6-imageformats qt6-multimedia qt6-multimedia-ffmpeg qt6-quick3d qt6-shadertools
         # Complete desktop & terminal suite (Nautilus, Kitty, Fastfetch, Fish, Starship, Onde CLI)
-        nautilus sushi kitty fastfetch fish starship eza zoxide btop adw-gtk-theme papirus-icon-theme
+        nautilus sushi ntfs-3g udisks2 kitty fastfetch fish starship eza zoxide btop adw-gtk-theme papirus-icon-theme
         firefox pwvucontrol hyprpicker hyprsunset mpv ffmpeg yt-dlp sound-theme-freedesktop
         # Wayland, GTK4 & Python tools (ano-shell + bin/ + onde-cli)
         python python-pip python-setuptools python-wheel python-gobject gtk4 python-pillow python-rich python-mutagen
@@ -576,6 +576,28 @@ fi
 if [[ -x "$HOME/.local/share/ano-shell/onde-cli/onde-cli" ]] && [[ ! -x /usr/bin/onde-cli ]] && [[ ! -e /usr/local/bin/onde-cli || -L /usr/local/bin/onde-cli ]]; then
     run sudo install -d /usr/local/bin
     run sudo ln -sf "$HOME/.local/share/ano-shell/onde-cli/onde-cli" /usr/local/bin/onde-cli
+fi
+if [[ -x "$HOME/.local/bin/monter-volume-windows" ]] && [[ ! -x /usr/bin/monter-volume-windows ]] && [[ ! -e /usr/local/bin/monter-volume-windows || -L /usr/local/bin/monter-volume-windows ]]; then
+    run sudo install -d /usr/local/bin
+    run sudo ln -sf "$HOME/.local/bin/monter-volume-windows" /usr/local/bin/monter-volume-windows
+fi
+
+# Configure UDisks2 to use ntfs-3g so Windows NTFS partitions mount in full read-write (no read-only Desktop/Downloads)
+if command -v ntfs-3g >/dev/null 2>&1; then
+    if [[ ! -f /etc/udisks2/mount_options.conf ]] || ! grep -Eq '^[[:space:]]*ntfs_drivers[[:space:]]*=[[:space:]]*ntfs(,|$)' /etc/udisks2/mount_options.conf 2>/dev/null; then
+        if (( DRY_RUN )); then
+            printf "  [dry-run] configure /etc/udisks2/mount_options.conf (ntfs-3g full rw)\n"
+        else
+            sudo install -d /etc/udisks2
+            printf '%s\n' \
+                '[defaults]' \
+                'ntfs_drivers=ntfs,ntfs3' \
+                'ntfs:ntfs_defaults=uid=$UID,gid=$GID,umask=0022,windows_names,remove_hiberfile' \
+                'ntfs:ntfs_allow=uid=$UID,gid=$GID,umask,dmask,fmask,locale,norecover,ignore_case,windows_names,compression,nocompression,big_writes,remove_hiberfile' \
+                | sudo tee /etc/udisks2/mount_options.conf >/dev/null 2>&1 && sudo chmod 644 /etc/udisks2/mount_options.conf || true
+        fi
+        ok "$(t "Montage NTFS lecture-écriture complète configuré (UDisks2 + ntfs-3g)" "Full read-write NTFS mounting configured (UDisks2 + ntfs-3g)")"
+    fi
 fi
 
 step "$(t \

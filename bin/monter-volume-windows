@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# ============================================================================
+#  monter-volume-windows — Mount Windows NTFS partitions in full read-write
+#  Part of Ano Shell (EN / FR).
+#
+#  Fixes automatically:
+#    1. Dirty NTFS flag / Windows Fast Startup hibernation (ntfsfix -d / remove_hiberfile)
+#    2. Kernel ntfs3 bug that strips write bits (dr-xr-xr-x) on Windows folders
+#       with desktop.ini (Desktop, Downloads, Pictures, Music, Users...) by
+#       configuring UDisks2 to prefer ntfs-3g (/etc/udisks2/mount_options.conf).
+# ============================================================================
+set -uo pipefail
+
+detect_ui_lang() {
+    local raw="${ANOSHELL_LANG:-}"
+    if [[ -z "$raw" && -f "$HOME/.config/ano-shell/lang.json" ]]; then
+        raw="$(sed -n 's/.*"lang"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$HOME/.config/ano-shell/lang.json" | head -n1 || true)"
+        [[ "$raw" == "auto" ]] && raw=""
+    fi
+    [[ -z "$raw" ]] && raw="${LC_ALL:-${LC_MESSAGES:-${LANG:-en}}}"
+    case "${raw,,}" in
+        fr*) echo "fr" ;;
+        *)   echo "en" ;;
+    esac
+}
+
+UI_LANG="$(detect_ui_lang)"
+t() { [[ "$UI_LANG" == "fr" ]] && printf '%s' "$1" || printf '%s' "$2"; }
+
+MIN_DATA_BYTES=$((2 * 1024 * 1024 * 1024)) # 2 GiB (skips Windows Recovery / WinRE partitions)
+uid=$(id -u)
+gid=$(id -g)
+user_name=$(id -un)
+
+usage() {
+    if [[ "$UI_LANG" == "fr" ]]; then
+        cat <<'EOF'
+Usage : monter-volume-windows [OPTION | CIBLE]
+
+Monte automatiquement la partition Windows (NTFS) en lecture-écriture complète (rw).
+
+Options :
+  --all, --tous      Monte toutes les partitions NTFS (>= 2 Go)
+  --list, --lister   Affiche les partitions NTFS détectées
+  -h, --help         Affiche cette aide
+
+Cible optionnelle :
+  /dev/sdXN, sdXN, UUID ou LABEL d'une partition NTFS précise.
+EOF
+    else
+        cat <<'EOF'
+Usage: monter-volume-windows [OPTION | TARGET]
+
+Automatically mounts the Windows (NTFS) partition in full read-write (rw) mode.
+
+Options:
+  --all, --tous      Mount all NTFS partitions (>= 2 GiB)
+  --list, --lister   List detected NTFS partitions
+  -h, --help         Show this help
+
+Optional target:
+  /dev/sdXN, sdXN, UUID or LABEL of a specific NTFS partition.
+EOF
+    fi
+}
+
+list_ntfs_devices() {
+    local all_ntfs=() big_ntfs=()
+    local name fstype size
+    while read -r name fstype size _; do
+        [[ "$fstype" == "ntfs" ]] || continue
+        [[ -b "$name" ]] || continue
+        all_ntfs+=("${size} ${name}")
+        if [[ "$size" =~ ^[0-9]+$ ]] && (( size >= MIN_DATA_BYTES )); then
+            big_ntfs+=("${size} ${name}")
+        fi
+    done < <(lsblk -nrpo NAME,FSTYPE,SIZE -b 2>/dev/null)
+
+    if (( ${#big_ntfs[@]} > 0 )); then
+        printf '%s\n' "${big_ntfs[@]}" | sort -rn | awk '{print $2}'
+    elif (( ${#all_ntfs[@]} > 0 )); then
+        printf '%s\n' "${all_ntfs[@]}" | sort -rn | awk '{print $2}'
+    fi
+}
+
+print_ntfs_list() {
+    local found=0
+    local dev size label uuid mp mode
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        found=1
+        size=$(lsblk -no SIZE "$dev" 2>/dev/null | head -n1 | xargs)
+        label=$(lsblk -no LABEL "$dev" 2>/dev/null | head -n1 | xargs)
+        uuid=$(lsblk -no UUID "$dev" 2>/dev/null | head -n1 | xargs)
+        mp=$(findmnt -rn -S "$dev" -o TARGET 2>/dev/null | head -n1)
+        if [[ -n "$mp" ]]; then
+            mode=$(findmnt -rn -S "$dev" -o OPTIONS 2>/dev/null | cut -d, -f1)
+            printf '%s  (%s)  UUID=%s%s  [%s: %s]\n' \
+                "$dev" "$size" "${uuid:-?}" "${label:+  LABEL=$label}" "$mode" "$mp"
+        else
+            printf '%s  (%s)  UUID=%s%s  [%s]\n' \
+                "$dev" "$size" "${uuid:-?}" "${label:+  LABEL=$label}" \
+                "$(t "non monté" "unmounted")"
+        fi
+    done < <(lsblk -nrpo NAME,FSTYPE 2>/dev/null | awk '$2 == "ntfs" {print $1}')
+
+    if (( ! found )); then
+        printf '%s\n' "$(t "Aucune partition NTFS détectée." "No NTFS partition detected.")"
+        return 1
+    fi
+}
+
+resolve_target() {
+    local target="$1"
+    if [[ -b "$target" ]]; then
+        readlink -f "$target"
+    elif [[ -e "/dev/disk/by-uuid/$target" ]]; then
+        readlink -f "/dev/disk/by-uuid/$target"
+    elif [[ -e "/dev/disk/by-label/$target" ]]; then
+        readlink -f "/dev/disk/by-label/$target"
+    elif [[ -b "/dev/$target" ]]; then
+        readlink -f "/dev/$target"
+    else
+        return 1
+    fi
+}
+
+run_root() {
+    if (( EUID == 0 )); then
+        "$@"
+    elif [[ -t 0 ]]; then
+        sudo "$@"
+    elif command -v pkexec >/dev/null 2>&1; then
+        pkexec "$@"
+    else
+        sudo "$@"
+    fi
+}
+
+# Vérifie que le volume est monté en rw ET sans dossiers verrouillés en dr-xr-xr-x par ntfs3
+is_full_rw_mount() {
+    local dev="$1"
+    local mp opts fstype
+    mp=$(findmnt -rn -S "$dev" -o TARGET | head -n1)
+    [[ -n "$mp" ]] || return 1
+
+    opts=$(findmnt -rn -S "$dev" -o OPTIONS | head -n1)
+    [[ ",$opts," == *,rw,* ]] || return 1
+
+    fstype=$(findmnt -rn -S "$dev" -o FSTYPE | head -n1)
+    [[ "$fstype" != "ntfs3" ]] || return 1
+
+    [[ -w "$mp" ]] || return 1
+    if [[ -d "$mp/Users" && ! -w "$mp/Users" ]]; then
+        return 1
+    fi
+    return 0
+}
+
+unmount_current() {
+    local dev="$1" mp="$2"
+    if command -v gio >/dev/null 2>&1; then
+        gio mount -u "$mp" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$(findmnt -rn -S "$dev" -o TARGET)" ]]; then
+        udisksctl unmount -b "$dev" >/dev/null 2>&1 || true
+    fi
+    if [[ -n "$(findmnt -rn -S "$dev" -o TARGET)" ]]; then
+        run_root umount "$dev" || {
+            printf '%s %s :\n' \
+                "$(t "Impossible de démonter" "Unable to unmount")" "$mp" >&2
+            command -v fuser >/dev/null 2>&1 && fuser -vm "$mp" >&2 || true
+            return 1
+        }
+    fi
+    return 0
+}
+
+udisks_uses_ntfs3g() {
+    [[ -f /etc/udisks2/mount_options.conf ]] &&
+        grep -Eq '^[[:space:]]*ntfs_drivers[[:space:]]*=[[:space:]]*ntfs(,|$)' /etc/udisks2/mount_options.conf
+}
+
+mount_device() {
+    local device="$1"
+    local uuid mount_point mount_mode fstype result fallback_dir
+
+    uuid=$(lsblk -no UUID "$device" 2>/dev/null | head -n1)
+    [[ -z "$uuid" ]] && uuid=$(basename "$device")
+
+    # 1. Déjà monté ?
+    mount_point=$(findmnt -rn -S "$device" -o TARGET | head -n1)
+    if [[ -n "$mount_point" ]]; then
+        if is_full_rw_mount "$device"; then
+            printf '%s : %s\n' \
+                "$(t "Volume déjà monté en lecture-écriture complète (rw)" "Volume already mounted in full read-write (rw)")" \
+                "$mount_point"
+            return 0
+        fi
+        mount_mode=$(findmnt -rn -S "$device" -o OPTIONS | cut -d, -f1)
+        fstype=$(findmnt -rn -S "$device" -o FSTYPE | head -n1)
+        printf '%s (%s, %s) : %s — %s\n' \
+            "$(t "Volume monté avec restrictions" "Volume mounted with restrictions")" \
+            "$mount_mode" "$fstype" "$mount_point" \
+            "$(t "démontage..." "unmounting...")"
+        unmount_current "$device" "$mount_point" || return 1
+    fi
+
+    # 2. Essai rapide sans mot de passe si UDisks2 utilise déjà ntfs-3g
+    if udisks_uses_ntfs3g; then
+        if result=$(udisksctl mount -b "$device" 2>&1); then
+            if is_full_rw_mount "$device"; then
+                mount_point=$(findmnt -rn -S "$device" -o TARGET | head -n1)
+                printf '%s\n' "$result"
+                printf '%s : %s\n' \
+                    "$(t "Prêt : lecture et écriture complètes activées" "Ready: full read-write access enabled")" \
+                    "$mount_point"
+                return 0
+            fi
+            mount_point=$(findmnt -rn -S "$device" -o TARGET | head -n1)
+            [[ -n "$mount_point" ]] && { unmount_current "$device" "$mount_point" || return 1; }
+        fi
+    fi
+
+    # 3. Réparation NTFS + configuration permanente UDisks2 (une seule élévation)
+    printf '%s (%s)...\n' \
+        "$(t "Réparation du volume NTFS et activation de l'écriture complète" "Repairing NTFS volume and enabling full read-write")" \
+        "$device"
+    if ! run_root bash -c '
+        set -uo pipefail
+        dev="$1"
+        conf="/etc/udisks2/mount_options.conf"
+
+        if [[ ! -f "$conf" ]] || ! grep -Eq "^[[:space:]]*ntfs_drivers[[:space:]]*=[[:space:]]*ntfs(,|$)" "$conf"; then
+            mkdir -p /etc/udisks2
+            printf "%s\n" \
+                "[defaults]" \
+                "ntfs_drivers=ntfs,ntfs3" \
+                "ntfs:ntfs_defaults=uid=\$UID,gid=\$GID,umask=0022,windows_names,remove_hiberfile" \
+                "ntfs:ntfs_allow=uid=\$UID,gid=\$GID,umask,dmask,fmask,locale,norecover,ignore_case,windows_names,compression,nocompression,big_writes,remove_hiberfile" \
+                > "$conf"
+            chmod 644 "$conf"
+        fi
+
+        if ! ntfsfix -d "$dev" >/dev/null 2>&1; then
+            tmp_mnt=$(mktemp -d)
+            if ntfs-3g -o rw,remove_hiberfile "$dev" "$tmp_mnt" >/dev/null 2>&1; then
+                umount "$tmp_mnt" || true
+            fi
+            rmdir "$tmp_mnt" 2>/dev/null || true
+            ntfsfix -d "$dev" >/dev/null 2>&1 || true
+        fi
+    ' _ "$device"; then
+        printf '%s\n' "$(t "Opération annulée ou refusée." "Operation cancelled or denied.")" >&2
+        return 1
+    fi
+
+    # 4. Montage via UDisks2 (intégration Nautilus + éjection sans mot de passe)
+    if result=$(udisksctl mount -b "$device" 2>&1) && is_full_rw_mount "$device"; then
+        mount_point=$(findmnt -rn -S "$device" -o TARGET | head -n1)
+        printf '%s\n' "$result"
+        printf '%s : %s\n' \
+            "$(t "Prêt : lecture et écriture complètes activées" "Ready: full read-write access enabled")" \
+            "$mount_point"
+        return 0
+    fi
+
+    mount_point=$(findmnt -rn -S "$device" -o TARGET | head -n1)
+    [[ -n "$mount_point" ]] && { unmount_current "$device" "$mount_point" || true; }
+
+    # 5. Secours en lecture-écriture directe via ntfs-3g
+    fallback_dir="/run/media/$user_name/$uuid"
+    if run_root bash -c '
+        set -euo pipefail
+        dev="$1"; mnt="$2"; uid="$3"; gid="$4"; usr="$5"
+        mkdir -p "/run/media/$usr"
+        command -v setfacl >/dev/null 2>&1 && setfacl -m "u:${usr}:rx" "/run/media/$usr" || chmod 755 "/run/media/$usr"
+        mkdir -p "$mnt"
+        ntfs-3g -o "rw,remove_hiberfile,uid=${uid},gid=${gid},umask=0022,windows_names" "$dev" "$mnt"
+    ' _ "$device" "$fallback_dir" "$uid" "$gid" "$user_name"; then
+        if is_full_rw_mount "$device"; then
+            printf '%s : %s\n' \
+                "$(t "Monté en lecture-écriture complète (ntfs-3g)" "Mounted in full read-write (ntfs-3g)")" \
+                "$fallback_dir"
+            return 0
+        fi
+    fi
+
+    printf '%s %s : %s\n' \
+        "$(t "Impossible de monter en lecture-écriture" "Failed to mount read-write")" \
+        "$device" "${result:-$(t "erreur inconnue" "unknown error")}" >&2
+    return 1
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    --list|--lister)
+        print_ntfs_list
+        exit $?
+        ;;
+    --all|--tous)
+        mapfile -t devices < <(list_ntfs_devices)
+        if (( ${#devices[@]} == 0 )); then
+            printf '%s\n' "$(t "Aucune partition Windows (NTFS) détectée." "No Windows (NTFS) partition detected.")" >&2
+            exit 1
+        fi
+        rc=0
+        for dev in "${devices[@]}"; do
+            mount_device "$dev" || rc=1
+        done
+        exit "$rc"
+        ;;
+    "")
+        device=$(list_ntfs_devices | head -n1)
+        if [[ -z "$device" ]]; then
+            printf '%s\n' "$(t "Aucune partition Windows (NTFS) détectée." "No Windows (NTFS) partition detected.")" >&2
+            exit 1
+        fi
+        mount_device "$device"
+        exit $?
+        ;;
+    *)
+        if ! device=$(resolve_target "$1"); then
+            printf '%s (%s).\n' \
+                "$(t "Volume Windows introuvable" "Windows volume not found")" "$1" >&2
+            exit 1
+        fi
+        mount_device "$device"
+        exit $?
+        ;;
+esac
