@@ -2079,13 +2079,39 @@ Item {
         delegate: QtObject {
             required property BluetoothDevice modelData
             readonly property bool on: modelData?.connected ?? false
+            property bool ready: false
 
-            onOnChanged: {
+            function notifyConnection(): void {
                 if (!root.ready)
                     return;
                 root.btDevice = modelData;
                 root.btOn = on;
                 root.flash("bt", on ? 4200 : 2200);
+                // Popup 3D façon AirPodsDesktop à la connexion d'écouteurs (toujours actif
+                // même quand le panneau Earbuds est déchargé par LazyPanel en profil Éco/Auto)
+                if (on && root.screenState) {
+                    const isEarbud = /cetw|bx012|airpod|bud|ear|head|audio/i.test(modelData?.name ?? "")
+                        || /audio|head|ear|phone/i.test(modelData?.icon ?? "");
+                    if (isEarbud) {
+                        const active = ShellState.forActive();
+                        if ((!active || active === root.screenState) && !root.screenState.earbuds) {
+                            root.screenState.earbudsAuto = true;
+                            root.screenState.earbuds = true;
+                        }
+                    }
+                }
+            }
+
+            Component.onCompleted: {
+                ready = true;
+                if (root.ready && on)
+                    notifyConnection();
+            }
+
+            onOnChanged: {
+                if (!ready)
+                    return;
+                notifyConnection();
             }
         }
     }
@@ -4876,6 +4902,64 @@ print(json.dumps({"freq": sum(freqs)//len(freqs) if freqs else 0, "fan": fan, "l
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             onClicked: Quickshell.execDetached([`${Quickshell.env("HOME")}/.local/bin/drive-sync`, transferFace.isPaused ? "resume" : "pause"])
+                        }
+                    }
+
+                    // Annuler et exclure définitivement le fichier Drive en cours
+                    Rectangle {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: transferFace.isUpload && (root.transfer?.file ?? "") !== ""
+                        width: trCancelRow.implicitWidth + 16
+                        height: 34
+                        radius: 17
+                        scale: trCancelArea.pressed ? 0.94 : 1
+                        color: Qt.alpha(root.red, trCancelArea.pressed ? 0.3 : trCancelArea.containsMouse ? 0.22 : 0.13)
+                        border.width: 0.5
+                        border.color: Qt.alpha(root.red, trCancelArea.containsMouse ? 0.55 : 0.34)
+
+                        Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+                        Behavior on color { ColorAnimation { duration: 150 } }
+
+                        Rectangle {
+                            anchors.top: parent.top
+                            anchors.topMargin: 1
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: Math.max(14, parent.width - 18)
+                            height: 1
+                            radius: 0.5
+                            color: "#ffffff"
+                            opacity: Colours.light ? 0.32 : 0.18
+                        }
+
+                        Row {
+                            id: trCancelRow
+
+                            anchors.centerIn: parent
+                            spacing: 4
+
+                            MaterialIcon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "close"
+                                color: root.red
+                                fontStyle: Tokens.font.icon.size(14).build()
+                                fill: 1
+                            }
+                            StyledText {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: I18n.tr("Annuler")
+                                color: root.red
+                                font.pointSize: 8.2
+                                font.weight: Font.Bold
+                            }
+                        }
+
+                        MouseArea {
+                            id: trCancelArea
+
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Quickshell.execDetached([`${Quickshell.env("HOME")}/.local/bin/drive-sync`, "skip", root.transfer?.file ?? ""])
                         }
                     }
 

@@ -172,7 +172,7 @@ class Tracker:
         En pause, rclone est gelé : on garde l'envoi affiché (paused) pour pouvoir le reprendre depuis l'île."""
         paused = os.path.exists(DRIVE_PAUSE)
         idle = {"drive:pause": {"kind": "upload", "name": "Sauvegarde Drive", "done": 0, "total": 0, "dir": HOME,
-                                "final": "", "count": "", "paused": True}} if paused else {}
+                                "file": "", "final": "", "count": "", "paused": True}} if paused else {}
         try:
             if now - os.path.getmtime(DRIVE_LOG) > 3 and not (paused and self.drive_frozen()):
                 return idle
@@ -181,7 +181,12 @@ class Tracker:
                 f.seek(0, os.SEEK_END)
                 f.seek(max(0, f.tell() - 65536))
                 lines = f.read().decode("utf-8", "replace").splitlines()
-            src = json.loads(first).get("source", "")
+            meta = json.loads(first)
+            if meta.get("cancelled"):
+                return idle
+            src = meta.get("source", "")
+            if not src:
+                return idle
         except (OSError, ValueError):
             return idle
         st = None
@@ -196,18 +201,34 @@ class Tracker:
             return idle
         sent, total = st.get("transfers", 0), st["totalTransfers"]
         cur = st.get("transferring") or []
-        name = os.path.basename(cur[0]["name"]) if cur else os.path.basename(src)
+        rel = cur[0].get("name", "") if cur else ""
+        name = os.path.basename(rel) if rel else os.path.basename(src)
+        file_path = os.path.join(src, rel) if rel else ""
         return {"drive:" + src: {
             "kind": "upload",
             "name": name,
             "done": int(st.get("bytes", 0)),
             "total": int(st.get("totalBytes", 0)),
             "dir": src,
+            "file": file_path,
             "final": src,
             "count": f"{min(sent + 1, total)} / {total}" if total > 1 else "",
             "doneName": f"{total} fichier{'s' if total > 1 else ''} · {os.path.basename(src)}",
             "paused": paused,
         }}
+
+    @staticmethod
+    def drive_copied_any():
+        """Vrai uniquement si le dernier rclone a effectivement envoyé au moins un fichier (évite un faux fini après annulation)."""
+        try:
+            with open(DRIVE_LOG, "rb") as f:
+                first = f.readline()
+                if b'"cancelled":true' in first:
+                    return False
+                data = f.read()
+                return b'"msg":"Copied (' in data
+        except OSError:
+            return False
 
     @staticmethod
     def drive_frozen():
@@ -241,8 +262,10 @@ class Tracker:
             if key not in current:
                 s = self.seen.pop(key)
                 info = s.get("info")
-                # Terminé (et pas annulé) : le fichier final existe
+                # Terminé (et pas annulé) : le fichier final existe (et au moins un fichier copié pour Drive)
                 if info and info["final"] and now - s["first"] >= MIN_AGE and os.path.exists(info["final"]):
+                    if key.startswith("drive:") and not self.drive_copied_any():
+                        continue
                     finished.append({"kind": info["kind"], "name": info.get("doneName") or os.path.basename(info["final"]), "path": info["final"]})
         for key, s in self.seen.items():
             if now - s["first"] < MIN_AGE:
@@ -258,6 +281,7 @@ class Tracker:
                 "total": info["total"],
                 "speed": max(0, int(speed)),
                 "dir": info["dir"],
+                "file": info.get("file", ""),
                 "count": info.get("count", ""),
                 "paused": info.get("paused", False),
             })

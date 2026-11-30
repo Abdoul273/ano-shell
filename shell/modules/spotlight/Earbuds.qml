@@ -24,7 +24,7 @@ Item {
     readonly property bool shown: screenState?.earbuds ?? false
 
     // ── Ouverture : le verre part de l'île et tombe jusqu'à sa place ──
-    property real morph: shown ? 1 : 0
+    property real morph: 0
     readonly property real offsetScale: 1 - morph
     property real fromX
     property real fromW: 200
@@ -114,7 +114,49 @@ Item {
 
     function close(): void {
         openedByAuto = false;
-        screenState.earbuds = false;
+        if (screenState) {
+            screenState.earbudsAuto = false;
+            screenState.earbuds = false;
+        }
+    }
+
+    function triggerOpen(): void {
+        if (island && island.h > 1) {
+            fromX = island.x;
+            fromW = island.w;
+            fromBottom = island.y + island.h;
+            fromR = island.radius;
+        } else {
+            fromX = island ? island.x + island.width / 2 - 100 : x;
+            fromW = 200;
+            fromBottom = island ? island.y + 38 : 38;
+            fromR = 19;
+        }
+        openedByAuto = screenState?.earbudsAuto ?? false;
+        if (screenState)
+            screenState.earbudsAuto = false;
+        scene.lidOpen = 0;
+        scene.leftLift = 0;
+        scene.rightLift = 0;
+        scene.pitch = 22;
+        scene.playIntro();
+        openAnimTimer.restart();
+        profileProc.running = true;
+        content.forceActiveFocus();
+        if (openedByAuto)
+            autoCloseTimer.restart();
+        morph = 1;
+    }
+
+    function triggerClose(): void {
+        openAnimTimer.stop();
+        liftTimer.stop();
+        autoCloseTimer.stop();
+        openedByAuto = false;
+        scene.leftLift = 0;
+        scene.rightLift = 0;
+        scene.lidOpen = 0;
+        morph = 0;
     }
 
     function syncLifts(): void {
@@ -139,41 +181,28 @@ Item {
         }
     }
 
+    Component.onCompleted: {
+        // Chargement paresseux (LazyPanel) : shown est déjà true à la création
+        if (shown)
+            Qt.callLater(() => {
+                if (root.shown)
+                    root.triggerOpen();
+            });
+    }
+
     onShownChanged: {
-        if (shown) {
-            if (island && island.h > 1) {
-                fromX = island.x;
-                fromW = island.w;
-                fromBottom = island.y + island.h;
-                fromR = island.radius;
-            } else {
-                fromX = island ? island.x + island.width / 2 - 100 : x;
-                fromW = 200;
-                fromBottom = island ? island.y + 38 : 38;
-                fromR = 19;
-            }
-            scene.lidOpen = 0;
-            scene.leftLift = 0;
-            scene.rightLift = 0;
-            scene.pitch = 22;
-            scene.playIntro();
-            openAnimTimer.restart();
-            profileProc.running = true;
-            content.forceActiveFocus();
-        } else {
-            openAnimTimer.stop();
-            liftTimer.stop();
-            autoCloseTimer.stop();
-            scene.leftLift = 0;
-            scene.rightLift = 0;
-            scene.lidOpen = 0;
-        }
+        if (shown)
+            triggerOpen();
+        else
+            triggerClose();
     }
 
     onLeftConnectedChanged: {
         if (shown) {
             syncLifts();
             profileProc.running = true;
+            if (openedByAuto && leftConnected)
+                autoCloseTimer.restart();
         }
     }
 
@@ -181,6 +210,8 @@ Item {
         if (shown) {
             syncLifts();
             profileProc.running = true;
+            if (openedByAuto && rightConnected)
+                autoCloseTimer.restart();
         }
     }
 
@@ -218,34 +249,6 @@ Item {
         onTriggered: {
             if (root.shown && root.openedByAuto && !hoverTracker.hovered && !scene.dragging)
                 root.close();
-        }
-    }
-
-    // Détection automatique de connexion façon AirPodsDesktop :
-    // l'île fait son flash habituel ET la goutte 3D s'ouvre en dessous
-    Instantiator {
-        model: Bluetooth.devices
-
-        delegate: QtObject {
-            required property BluetoothDevice modelData
-            readonly property bool on: modelData?.connected ?? false
-            property bool ready: false
-
-            Component.onCompleted: ready = true
-
-            onOnChanged: {
-                if (!ready || !on || !root.autoPopup)
-                    return;
-                const d = modelData;
-                const isEarbud = /cetw|bx012|airpod|bud|ear|head|audio/i.test(d?.name ?? "") || /audio|head|ear|phone/i.test(d?.icon ?? "");
-                if (!isEarbud)
-                    return;
-                if (!root.shown) {
-                    root.openedByAuto = true;
-                    root.screenState.earbuds = true;
-                    autoCloseTimer.restart();
-                }
-            }
         }
     }
 
@@ -582,6 +585,7 @@ Item {
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: parent.width - 20
                 height: 238
+                lidOpen: 0
                 active: root.visible
                 leftConnected: root.leftConnected
                 rightConnected: root.rightConnected
