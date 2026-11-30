@@ -83,8 +83,9 @@ Singleton {
     }
 
     function reloadHyprRules(): void {
-        // Flou Hyprland toujours actif derrière les gouttes/panneaux Liquid Glass
-        const ignoreAlpha = transparency.enabled ? Math.max(0, Math.min(transparency.base - 0.03, 0.2)) : 0.2;
+        // Flou Hyprland toujours actif derrière les gouttes/panneaux Liquid Glass.
+        // ignore_alpha = 0.10 : laisse passer le verre clair iOS 27 (alpha ~0.16+) tout en excluant l'ombre (<= 0.095).
+        const ignoreAlpha = transparency.enabled ? Math.max(0.08, Math.min(transparency.base - 0.03, 0.10)) : 0.10;
         if (Hypr.usingLua) {
             Hypr.extras.batchMessage([
                 `eval hl.layer_rule({ match = { namespace = "ano-shell-drawers" }, blur = true, ignore_alpha = ${ignoreAlpha}, animation = "fade" })`,

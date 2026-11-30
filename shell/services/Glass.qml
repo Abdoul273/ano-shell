@@ -47,17 +47,17 @@ Singleton {
     // Contrôles en verre bombé (shader glasscontrol) au lieu des simples dégradés. false = version d'avant.
     readonly property bool lensControls: controls
     // Opacité du verre quand le fond contraste avec le panneau (page blanche derrière un panneau
-    // sombre…) : le panneau garde sa couleur, comme sur macOS. Plus bas = plus transparent.
-    readonly property real thickAlpha: strength(Colours.light ? 0.44 : 0.45)
+    // sombre…) : reste cristallin et translucide façon iOS 27 tout en préservant la lisibilité.
+    readonly property real thickAlpha: strength(Colours.light ? 0.38 : 0.30)
 
     // Intensité du verre (curseur des Paramètres) : 0.5 garde les opacités d'origine
     readonly property real density: Math.max(0, Math.min(1, opts.density))
 
-    // Opacité d'origine → opacité selon l'intensité choisie (même formule que caelestia-glass-gtk)
+    // Opacité d'origine → opacité selon l'intensité choisie
     function strength(base: real): real {
         if (density <= 0.5)
             return base * (0.35 + 1.3 * density);
-        return base + (0.95 - base) * (density - 0.5) * 2;
+        return base + (0.90 - base) * (density - 0.5) * 2;
     }
 
     // Chaque carte en verre (couleur venant de tile()) devient sa propre pièce de verre
@@ -117,7 +117,7 @@ Singleton {
         JsonAdapter {
             id: opts
 
-            property string shell: "classic"
+            property string shell: "ios"
             property string gtk: "nautilus"
             property real density: 0.5
             property string performance: "auto"

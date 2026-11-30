@@ -1,7 +1,7 @@
 #version 440
 
-// Surface « liquid glass » façon macOS : teinte translucide, biseau lumineux,
-// reflet spéculaire qui suit le pointeur et fine aberration chromatique sur les bords.
+// Surface « Liquid Glass » façon iOS 27 / macOS 27 pour cartes autonomes
+// (notifications, toasts, HUD bureau, verrouillage).
 // Le flou de l'arrière-plan est fourni par Hyprland (layer rule blur).
 
 layout(location = 0) in vec2 qt_TexCoord0;
@@ -50,47 +50,55 @@ void main() {
     vec2 n = rimNormal(p, b, r);
     vec2 uv = qt_TexCoord0;
 
-    // Teinte de base + voile vertical (plus clair en haut, comme une lentille éclairée d'en haut)
+    // Teinte légère + clarté vitreuse douce (plus lumineuse en haut)
     vec3 col = tint;
     float a = tintAlpha;
-    float sheen = mix(0.10, 0.0, smoothstep(0.0, 0.55, uv.y)) * light;
+    float sheen = mix(0.085, 0.0, smoothstep(0.0, 0.55, uv.y)) * light;
     col = mix(col, vec3(1.0), sheen);
-    a += sheen * 0.5;
+    a += sheen * 0.42;
 
-    // Biseau : zone de réfraction simulée le long du bord
-    float bevelW = 14.0;
-    float bevel = exp(-e / bevelW * 2.2);
+    // Biseau concentré + Fresnel proche de la tranche
+    float bevel = exp(-e / 7.5 * 2.0);
+    float fresnel = exp(-e / 4.2 * 2.0);
 
-    // Lumière principale en haut à gauche, contre-reflet mesuré en bas à droite
-    vec2 L = normalize(vec2(-0.55, -0.85));
+    // Double arc spéculaire iOS 27 : haut-gauche vif + contre-reflet caustique bas-droite
+    vec2 L = normalize(vec2(-0.52, -0.85));
     float facing = dot(n, L);
-    float key = pow(max(facing, 0.0), 2.2);
-    float back = pow(max(-facing, 0.0), 2.8) * 0.42;
-    float spec = (key * 0.9 + back * 0.7) * bevel;
+    float key = pow(max(facing, 0.0), 1.75);
+    float back = pow(max(-facing, 0.0), 2.15) * 0.72;
+    float spec = (key * 0.46 + back * 0.34) * bevel;
 
-    // Liseré fin et directionnel (façon macOS 27 / iOS 27)
-    float line = smoothstep(1.5, 0.2, e);
-    float lineLit = line * (0.13 + 0.87 * max(key, back * 1.15));
+    // Arête rasoir continue (~1.35 px) modulée par les deux arcs
+    float line = smoothstep(1.55, 0.22, e);
+    float lineLit = line * (0.24 + 0.76 * max(key * 1.15, back * 1.05));
 
-    // Aberration chromatique sur le biseau : léger décalage des teintes selon la normale
-    vec3 chroma = vec3(0.5 + 0.5 * n.x, 0.5 + 0.25 * (n.x + n.y), 0.5 + 0.5 * n.y);
-    vec3 rimCol = mix(vec3(1.0), chroma, 0.09);
+    // Irisation prismatique subtile sur la tranche
+    vec3 chroma = vec3(0.55 + 0.45 * n.x, 0.62 + 0.22 * (n.x + n.y), 0.58 - 0.42 * n.x);
+    vec3 rimCol = mix(vec3(1.0), chroma, 0.16);
 
-    col = mix(col, rimCol, clamp(spec * 0.48 * light + lineLit * 0.78, 0.0, 1.0));
-    a += spec * 0.22 * light + lineLit * 0.34;
+    col = mix(col, vec3(1.0), fresnel * 0.10 * light);
+    a += fresnel * 0.05;
 
-    // Épaisseur : léger assombrissement intérieur juste derrière le liseré
-    float inner = smoothstep(2.0, 5.0, e) * (1.0 - smoothstep(5.0, 22.0, e));
-    col *= 1.0 - inner * 0.06;
+    // Caustique interne du bord opposé
+    float caustic = back * bevel * (1.0 - line * 0.55) * 0.30;
+    col = mix(col, vec3(1.0), caustic * light);
+    a += caustic * 0.12;
 
-    // Reflet spéculaire qui suit le pointeur (calculé uniquement au survol)
+    col = mix(col, rimCol, clamp((spec + lineLit * 0.90) * light, 0.0, 1.0));
+    a += spec * 0.24 * light + lineLit * 0.46;
+
+    // Épaisseur 3D : léger creux d'ombre interne juste derrière le biseau
+    float inner = smoothstep(2.0, 5.5, e) * (1.0 - smoothstep(5.5, 18.0, e));
+    col *= 1.0 - inner * 0.10;
+
+    // Éclat liquide réactif au pointeur
     if (hover > 0.005) {
         vec2 mp = (mouse - 0.5) * size;
         float md = length(p - mp);
         float spot = exp(-(md * md) / (2.0 * 90.0 * 90.0)) * hover;
-        float spotRim = exp(-(md * md) / (2.0 * 55.0 * 55.0)) * hover * (line + bevel * 0.6);
-        col = mix(col, vec3(1.0), clamp(spot * 0.10 + spotRim * 0.55, 0.0, 1.0));
-        a += spot * 0.06 + spotRim * 0.35;
+        float spotRim = exp(-(md * md) / (2.0 * 60.0 * 60.0)) * hover * (line + bevel * 0.7);
+        col = mix(col, vec3(1.0), clamp(spot * 0.09 + spotRim * 0.68, 0.0, 1.0));
+        a += spot * 0.05 + spotRim * 0.36;
     }
 
     a = clamp(a, 0.0, 1.0) * mask * qt_Opacity;

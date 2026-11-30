@@ -599,7 +599,8 @@ StyledWindow {
         }
     }
 
-    // Fond d'écran lu par le verre « iOS » pour la réfraction (demi-résolution : léger en mémoire).
+    // Fond d'écran lu par le verre « iOS » pour la réfraction (pleine résolution hors batterie
+    // pour une netteté rasoir iOS 27, 0.75× en mode éco/batterie).
     // Image fixe + fond animé (sur secteur seulement, comme le fond lui-même) par-dessus.
     Item {
         id: wallpaperSrc
@@ -609,11 +610,14 @@ StyledWindow {
         Image {
             id: wallpaperImg
 
+            readonly property real resScale: Glass.fastShader ? 0.75 : 1.0
+
             anchors.fill: parent
             asynchronous: true
             cache: false
+            smooth: true
             fillMode: Image.PreserveAspectCrop
-            sourceSize: Qt.size(Math.round(width / 2), Math.round(height / 2))
+            sourceSize: Qt.size(Math.max(1, Math.round(width * resScale)), Math.max(1, Math.round(height * resScale)))
             source: Glass.ios && Wallpapers.current ? `file://${Wallpapers.current}` : ""
         }
 
@@ -638,13 +642,16 @@ StyledWindow {
     ShaderEffectSource {
         id: wallpaperTex
 
+        readonly property real resScale: Glass.fastShader ? 0.75 : 1.0
+
         anchors.fill: parent
         sourceItem: wallpaperSrc
         hideSource: true
         live: false
         visible: false
+        smooth: true
         mipmap: true
-        textureSize: Qt.size(Math.round(width / 2), Math.round(height / 2))
+        textureSize: Qt.size(Math.max(1, Math.round(width * resScale)), Math.max(1, Math.round(height * resScale)))
 
         Connections {
             target: wallpaperImg
@@ -721,7 +728,9 @@ StyledWindow {
         hideSource: true
         live: false
         visible: false
-        textureSize: Qt.size(Math.round(width / 4), Math.round(height / 4))
+        smooth: true
+        mipmap: true
+        textureSize: Qt.size(Math.max(1, Math.round(width / 4)), Math.max(1, Math.round(height / 4)))
 
         Component.onCompleted: maskRefresh.restart()
     }
@@ -771,21 +780,22 @@ StyledWindow {
 
         ShaderEffect {
             // Uniformes du style iOS (ignorés par le shader classique)
-            readonly property vector4d zone: Qt.vector4d(bar.implicitWidth, root.borderThickness, root.borderThickness, root.borderThickness)
+            readonly property vector4d zone: Qt.vector4d(bar.implicitWidth, Island.hideTopBorder ? 0 : root.borderThickness, root.borderThickness, root.borderThickness)
             readonly property real refraction: wallpaperImg.status === Image.Ready ? 1 : 0
             readonly property real thickAlpha: Glass.thickAlpha
             readonly property real unknownBg: 0
             readonly property real clearGlass: Glass.clear ? 1 : 0
-            readonly property real clearVeil: Glass.strength(Colours.light ? 0.38 : 0.34)
+            readonly property real clearVeil: Glass.strength(Colours.light ? 0.26 : 0.22)
             readonly property var wallpaper: wallpaperTex
             readonly property var windows: windowMaskTex
 
             readonly property vector2d texel: Qt.vector2d(1 / Math.max(1, width), 1 / Math.max(1, height))
             readonly property vector3d tint: Qt.vector3d(root.surfaceColour.r, root.surfaceColour.g, root.surfaceColour.b)
-            readonly property real tintAlpha: Glass.strength(Glass.ios ? (Colours.light ? 0.3 : 0.24) : Colours.light ? 0.56 : 0.46)
-            readonly property real light: Colours.light ? 1.2 : 1
-            // Sur batterie (hors ultra) : sans ombre → sortie shader en 1 lecture sur 93 % de l'écran
-            readonly property real shadowStrength: (UPower.onBattery && Glass.ecoOnBattery) ? 0 : 0.17 * Math.max(0, root.shadowOpacity) / 0.7
+            readonly property real tintAlpha: Glass.strength(Glass.ios ? (Colours.light ? 0.24 : 0.16) : Colours.light ? 0.48 : 0.38)
+            readonly property real light: Colours.light ? 1.22 : 1.05
+            // Ombre portée maintenue sous ignore_alpha (0.10) pour éviter tout halo de flou Hyprland ;
+            // coupée sur batterie (hors ultra) → sortie shader en 1 lecture sur 90 %+ de l'écran.
+            readonly property real shadowStrength: (UPower.onBattery && Glass.ecoOnBattery) ? 0 : 0.095 * Math.max(0, root.shadowOpacity) / 0.7
             readonly property point mouse: interactions.containsMouse
                 ? Qt.point(interactions.mouseX / Math.max(1, width), interactions.mouseY / Math.max(1, height))
                 : Qt.point(0.5, 0.0)

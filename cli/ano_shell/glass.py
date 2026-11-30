@@ -60,8 +60,8 @@ def detect_hardware_profile() -> dict[str, Any]:
         "recommended": {
             "shell": "ios",
             "gtk": "complet" if is_dedicated else "nautilus",
-            "density": 0.62 if low_power else 0.55,
-            "performance": "eco" if low_power else "ultra",
+            "density": 0.5,
+            "performance": "auto" if has_battery else "ultra",
             "batteryAutoEco": has_battery,
         },
     }
