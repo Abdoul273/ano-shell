@@ -20,7 +20,15 @@ Singleton {
     readonly property string imagecache: `${cache}/imagecache`
     readonly property string notifimagecache: `${imagecache}/notifs`
     readonly property string wallsdir: Quickshell.env("ANOSHELL_WALLPAPERS_DIR") || absolutePath(GlobalConfig.paths.wallpaperDir)
-    readonly property string recsdir: Quickshell.env("ANOSHELL_RECORDINGS_DIR") || `${videos}/Recordings`
+    readonly property string recsdir: {
+        const envDir = Quickshell.env("ANOSHELL_RECORDINGS_DIR");
+        if (envDir)
+            return envDir;
+        const lang = (Quickshell.env("ANOSHELL_LANG") || Qt.locale().name || "").toLowerCase();
+        return (lang.startsWith("fr") || videos.endsWith("/Vidéos"))
+            ? `${videos}/ENREGISTREMENTS ECRAN`
+            : `${videos}/Recordings`;
+    }
     readonly property string libdir: Quickshell.env("ANOSHELL_LIB_DIR") || "/usr/lib/ano-shell"
     readonly property string sounds: `${Quickshell.env("XDG_CONFIG_HOME") || `${home}/.config`}/quickshell/ano-shell/assets/sounds`
 

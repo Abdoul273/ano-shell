@@ -808,6 +808,8 @@ Item {
         function onRecordRequest(args: var, delay: int): void {
             if (root.screen !== Quickshell.screens[0])
                 return;
+            if (Recorder.running || Recorder.busy || root.countLeft > 0)
+                return;
             root.recArgs = args;
             if (delay <= 0) {
                 Recorder.start(args);
@@ -2129,7 +2131,7 @@ Item {
             if (!root.ready)
                 return;
             // Le point rouge de l'île montre déjà l'enregistrement : pas de notification en plus
-            if ((n?.appName ?? "").startsWith("ano-shell") && /^Enregistrement (démarré|en pause|repris)/.test(n?.summary ?? ""))
+            if ((n?.appName ?? "").startsWith("ano-shell") && /^(Enregistrement (démarré|en pause|repris)|Recording (started|paused|resumed))/.test(n?.summary ?? ""))
                 return;
             if (Island.notifCenter && !n?.isToast)
                 return;
@@ -10739,6 +10741,7 @@ print(json.dumps({"freq": sum(freqs)//len(freqs) if freqs else 0, "fan": fan, "l
                         id: recPauseArea
 
                         anchors.fill: parent
+                        enabled: !Recorder.busy
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: Recorder.togglePause()
@@ -10751,6 +10754,7 @@ print(json.dumps({"freq": sum(freqs)//len(freqs) if freqs else 0, "fan": fan, "l
                     width: stopRecRow.implicitWidth + 24
                     height: 38
                     radius: 19
+                    opacity: Recorder.busy ? 0.6 : 1
                     scale: stopRecArea.pressed ? 0.93 : 1
                     color: stopRecArea.pressed ? Qt.darker("#ff453a", 1.15) : stopRecArea.containsMouse ? Qt.lighter("#ff453a", 1.08) : "#ff453a"
                     border.width: 0.5
@@ -10796,6 +10800,7 @@ print(json.dumps({"freq": sum(freqs)//len(freqs) if freqs else 0, "fan": fan, "l
                         id: stopRecArea
 
                         anchors.fill: parent
+                        enabled: !Recorder.busy
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: Recorder.stop()

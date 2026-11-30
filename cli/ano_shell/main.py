@@ -179,8 +179,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_rec = sub.add_parser("record", help=tr("Enregistrer l'écran (gpu-screen-recorder)", "Record screen (gpu-screen-recorder)"))
     sp_rec.add_argument("-r", "--region", nargs="?", const="slurp", help=tr("Zone (slurp ou géométrie)", "Region (slurp or geometry)"))
     sp_rec.add_argument("-s", "--sound", action="store_true", help=tr("Capturer le son système", "Capture system audio"))
+    sp_rec.add_argument("-m", "--mic", action="store_true", help=tr("Capturer le microphone", "Capture microphone"))
     sp_rec.add_argument("-p", "--pause", action="store_true", help=tr("Mettre en pause / reprendre", "Pause / resume"))
     sp_rec.add_argument("-c", "--clipboard", action="store_true", help=tr("Copier le chemin de la vidéo", "Copy video path to clipboard"))
+    sp_rec.add_argument("--start", action="store_true", help=tr("Démarrer uniquement (ne coupe pas un enregistrement)", "Start only (do not toggle off)"))
+    sp_rec.add_argument("--stop", action="store_true", help=tr("Arrêter l'enregistrement en cours", "Stop current recording"))
+    sp_rec.add_argument("--status", action="store_true", help=tr("Afficher et synchroniser l'état JSON", "Print and reconcile JSON state"))
+    sp_rec.add_argument("--notify-saved", default="", help=argparse.SUPPRESS)
 
     # glass
     sp_glass = sub.add_parser("glass", help=tr("Configurer le rendu Liquid Glass (shell, GTK, Qt/Darkly)", "Configure Liquid Glass rendering (shell, GTK, Qt/Darkly)"))

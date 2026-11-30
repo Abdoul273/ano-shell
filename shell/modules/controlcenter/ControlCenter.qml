@@ -59,6 +59,8 @@ Item {
     }
 
     function startRecording(): void {
+        if (Recorder.running || Recorder.busy)
+            return;
         saveRecPrefs();
         const args = [];
         if (recSound)
@@ -3613,6 +3615,8 @@ Item {
                                 text: I18n.tr("Arrêter")
                                 red: true
                                 onClicked: {
+                                    if (Recorder.busy)
+                                        return;
                                     Recorder.stop();
                                     root.close();
                                 }
