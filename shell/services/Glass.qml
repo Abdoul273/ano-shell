@@ -36,19 +36,18 @@ Singleton {
     readonly property bool lazyPanels: !ultra
     readonly property bool ecoOnBattery: !ultra
     readonly property bool ios: panels && style === "ios"
-    // Verre plein façon iOS 26 / macOS 27 : tout l'intérieur des panneaux posés sur le bureau
-    // montre le fond net à travers une lentille (et plus seulement les bords). false = flou d'avant.
-    // Sur batterie (hors profil ultra) : flou classique, plus léger pour le GPU intégré.
-    readonly property bool clear: ios && (ultra || !UPower.onBattery)
+    // Verre optique net façon iOS 27 / macOS 27 : tout l'intérieur des panneaux (sur le bureau
+    // comme au-dessus des fenêtres) réfracte la scène réelle nette. Sur batterie, la capture
+    // bascule en mode événementiel 0 FPS continu avec liquidios-fast sans jamais perdre la netteté.
+    readonly property bool clear: ios
     // Le verre montre aussi le fond animé (2ᵉ lecture de la vidéo, sur secteur seulement et hors mode eco).
     readonly property bool clearVideo: clear && perfMode !== "eco"
     // Boutons et interrupteurs façon macOS (reflet, liseré, curseur lentille). false = style d'origine.
     readonly property bool controls: panels
     // Contrôles en verre bombé (shader glasscontrol) au lieu des simples dégradés. false = version d'avant.
     readonly property bool lensControls: controls
-    // Opacité du verre quand le fond contraste avec le panneau (page blanche derrière un panneau
-    // sombre…) : reste cristallin et translucide façon iOS 27 tout en préservant la lisibilité.
-    readonly property real thickAlpha: strength(Colours.light ? 0.38 : 0.30)
+    // Opacité maximale du voile quand le fond contraste fortement : reste cristallin façon iOS 27.
+    readonly property real thickAlpha: strength(Colours.light ? 0.30 : 0.23)
 
     // Intensité du verre (curseur des Paramètres) : 0.5 garde les opacités d'origine
     readonly property real density: Math.max(0, Math.min(1, opts.density))
@@ -66,20 +65,20 @@ Singleton {
     readonly property bool tileLens: lensControls && !(UPower.onBattery && ecoOnBattery)
 
     function isTile(c: color): bool {
-        if (!panels || c.a < 0.025 || c.a > 0.17)
+        if (!panels || c.a < 0.02 || c.a > 0.17)
             return false;
         const o = Colours.palette.m3onSurface;
         return Math.abs(c.r - o.r) + Math.abs(c.g - o.g) + Math.abs(c.b - o.b) < 0.03;
     }
 
-    // Fond des cartes à l'intérieur d'un panneau en verre : voile translucide au lieu d'un aplat
+    // Fond des cartes à l'intérieur d'un panneau en verre : capsule cristalline transparente
     function tile(original: color): color {
         if (!panels)
             return original;
-        // Plus la couleur d'origine est « haute » (container high, highest…), plus le voile
-        // est marqué : les états actifs et sélectionnés restent bien distincts.
         const depth = Math.abs(original.hslLightness - Colours.palette.m3surface.hslLightness);
-        const alpha = Math.max(0.035, Math.min(0.16, 0.04 + depth * 0.9));
+        const alpha = ios
+            ? Math.max(0.026, Math.min(0.125, 0.03 + depth * 0.76))
+            : Math.max(0.035, Math.min(0.16, 0.04 + depth * 0.9));
         return Qt.alpha(Colours.palette.m3onSurface, alpha);
     }
 

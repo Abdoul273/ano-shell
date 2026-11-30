@@ -25,7 +25,7 @@ Singleton {
             id: win
 
             // Fond de la zone des pages : verre léger (le flou vient de Hyprland)
-            color: Glass.panels ? Qt.alpha(Colours.palette.m3surface, Colours.light ? 0.5 : 0.36) : Colours.tPalette.m3surface
+            color: Glass.panels ? Qt.alpha(Colours.palette.m3surface, Glass.strength(Colours.light ? 0.34 : 0.24)) : Colours.tPalette.m3surface
             surfaceFormat.opaque: false
 
             onVisibleChanged: {

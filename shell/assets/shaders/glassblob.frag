@@ -1,7 +1,7 @@
 #version 440
 
 // Liquid glass (style classique) pour une forme quelconque (cadre, barre, panneaux).
-// Aligné sur la netteté de tranche iOS 27 / macOS 27 ; le flou vient de Hyprland.
+// Aligné sur l'arête cristal pincée à double arc iOS 27 / macOS 27 ; le flou vient de Hyprland.
 
 layout(location = 0) in vec2 qt_TexCoord0;
 layout(location = 0) out vec4 fragColor;
@@ -20,19 +20,22 @@ layout(std140, binding = 0) uniform buf {
 
 layout(binding = 1) uniform sampler2D source;
 
+const float PI = 3.14159265359;
 const float PI2 = 6.28318530718;
 
 float ring(vec2 uv, float radius, int n, out vec2 grad) {
     float sum = 0.0;
-    grad = vec2(0.0);
+    vec2 g = vec2(0.0);
+    float invN = 1.0 / float(n);
     for (int i = 0; i < n; i++) {
-        float ang = PI2 * (float(i) + 0.5) / float(n);
+        float ang = PI2 * (float(i) + 0.5) * invN;
         vec2 dir = vec2(cos(ang), sin(ang));
         float s = texture(source, uv + dir * radius * texel).a;
         sum += s;
-        grad -= dir * s;
+        g -= dir * s;
     }
-    return sum / float(n);
+    grad = g * invN;
+    return sum * invN;
 }
 
 void main() {
@@ -73,43 +76,44 @@ void main() {
         avgWide = ring(uv, 13.0, 12, gWide);
         avgMid = ring(uv, 5.5, 8, gMid);
         vec2 gNarrow;
-        avgNarrow = ring(uv, 1.35, 8, gNarrow);
+        avgNarrow = ring(uv, 1.25, 8, gNarrow);
     }
 
     float bevel = clamp((1.0 - avgWide) * 2.0, 0.0, 1.0);
     float bevelIn = clamp((1.0 - avgMid) * 2.0, 0.0, 1.0);
-    float line = smoothstep(0.06, 0.92, clamp((1.0 - avgNarrow) * 2.35, 0.0, 1.0));
+    float line = smoothstep(0.08, 0.90, clamp((1.0 - avgNarrow) * 2.45, 0.0, 1.0));
+    float slopeWide = clamp(length(gWide) * PI, 0.0, 1.0);
+    float slopeMid = clamp(length(gMid) * PI, 0.0, 1.0);
 
-    vec2 gComb = gMid * 0.6 + gWide * 0.4;
-    vec2 n = length(gComb) > 1e-4 ? normalize(gComb) : vec2(0.0);
+    vec2 gComb = gMid * 0.62 + gWide * 0.38;
+    vec2 n = length(gComb) > 1e-5 ? normalize(gComb) : vec2(0.0);
 
     vec2 L = normalize(vec2(-0.52, -0.85));
     float facing = dot(n, L);
-    float key = pow(max(facing, 0.0), 1.8);
-    float back = pow(max(-facing, 0.0), 2.2) * 0.68;
-    float spec = (key * 0.42 + back * 0.30) * pow(bevelIn, 1.5);
+    float key = pow(max(facing, 0.0), 1.95);
+    float back = pow(max(-facing, 0.0), 2.35) * 0.78;
+    float spec = (key * 0.44 + back * 0.32) * pow(bevelIn * slopeMid, 1.55);
 
-    vec3 chroma = vec3(0.55 + 0.45 * n.x, 0.62 + 0.22 * (n.x + n.y), 0.58 - 0.42 * n.x);
-    vec3 rimCol = mix(vec3(1.0), chroma, 0.18);
+    vec3 chroma = vec3(0.54 + 0.46 * n.x, 0.62 + 0.22 * (n.x + n.y), 0.58 - 0.44 * n.x);
+    vec3 rimCol = mix(vec3(1.0), chroma, 0.16);
 
-    float lineLit = line * (0.24 + 0.76 * max(key * 1.15, back * 1.05));
+    float lineLit = line * (0.07 + 0.93 * max(key * 1.18, back * 1.08));
 
     vec3 col = tint;
     float a = tintAlpha;
     col = mix(col, vec3(1.0), 0.025 * light);
-    col = mix(col, rimCol, clamp((spec + lineLit * 0.88) * light, 0.0, 1.0));
-    a += spec * 0.22 * light + lineLit * 0.44;
+    col = mix(col, rimCol, clamp((spec + lineLit * 0.94) * light, 0.0, 1.0));
+    a += spec * 0.22 * light + lineLit * 0.48;
 
-    // Épaisseur du verre : léger assombrissement interne juste derrière le biseau
-    col *= 1.0 - bevel * (1.0 - bevelIn) * 0.12;
+    col *= 1.0 - bevel * (1.0 - bevelIn) * 0.14 * slopeWide;
 
     if (hover > 0.005) {
         vec2 md = (uv - mouse) / texel;
         float d2 = dot(md, md);
         float spot = exp(-d2 / (2.0 * 110.0 * 110.0)) * hover;
         float spotRim = exp(-d2 / (2.0 * 75.0 * 75.0)) * hover * (line + bevelIn * 0.8);
-        col = mix(col, vec3(1.0), clamp(spot * 0.075 + spotRim * 0.65, 0.0, 1.0));
-        a += spot * 0.04 + spotRim * 0.35;
+        col = mix(col, vec3(1.0), clamp(spot * 0.07 + spotRim * 0.70, 0.0, 1.0));
+        a += spot * 0.04 + spotRim * 0.38;
     }
 
     a = clamp(a, 0.0, 1.0) * a0 * qt_Opacity;

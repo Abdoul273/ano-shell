@@ -7,7 +7,7 @@ import qs.services
 // l'éclairage des bords sont appliqués ici.
 ShaderEffect {
     property color tintColour: Colours.palette.m3surface
-    property real tintOpacity: Glass.strength(Glass.ios ? (Colours.light ? 0.24 : 0.16) : Colours.light ? 0.48 : 0.38)
+    property real tintOpacity: Glass.strength(Glass.ios ? (Colours.light ? 0.20 : 0.14) : Colours.light ? 0.48 : 0.38)
     property real shadow: 0.095
     property Item pointerArea
     property bool pointerActive

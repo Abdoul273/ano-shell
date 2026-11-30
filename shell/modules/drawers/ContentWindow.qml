@@ -9,6 +9,7 @@ import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Services.UPower
 import Quickshell.Wayland
+import Quickshell.Widgets
 import AnoShell.Blobs
 import AnoShell.Config
 import qs.components
@@ -599,9 +600,71 @@ StyledWindow {
         }
     }
 
-    // Fond d'écran lu par le verre « iOS » pour la réfraction (pleine résolution hors batterie
-    // pour une netteté rasoir iOS 27, 0.75× en mode éco/batterie).
-    // Image fixe + fond animé (sur secteur seulement, comme le fond lui-même) par-dessus.
+    // Scène optique complète lue par le verre « iOS 27 » : fond d'écran + fenêtres Wayland
+    // capturées en direct (ScreencopyView par toplevel → aucune boucle infinie avec le shell).
+    // Résolution native 1.0× hors mode éco/batterie pour une netteté rasoir iOS 27.
+    readonly property list<var> visibleWindows: {
+        if (!Glass.ios || !root.monitor)
+            return [];
+        const seen = new Set();
+        const out = [];
+        const addList = (arr, isSpecial) => {
+            for (const t of (arr ?? [])) {
+                if (!t || seen.has(t))
+                    continue;
+                const ipc = t.lastIpcObject;
+                if (ipc && (ipc.hidden || ipc.mapped === false))
+                    continue;
+                seen.add(t);
+                out.push({
+                    toplevel: t,
+                    special: isSpecial
+                });
+            }
+        };
+        addList(root.monitor.activeWorkspace?.toplevels.values, false);
+        for (const t of (Hypr.toplevels.values ?? [])) {
+            const ipc = t?.lastIpcObject;
+            if (ipc?.pinned && t.monitor?.name === root.monitor.name)
+                addList([t], false);
+        }
+        const special = root.monitor.lastIpcObject.specialWorkspace?.name;
+        if (special)
+            addList(Hypr.workspaces.values.find(ws => ws.name === special)?.toplevels.values, true);
+        return out;
+    }
+
+    readonly property bool panelOpen: {
+        const s = root.screenState;
+        return panels.island.h > 46
+            || interactions.containsMouse
+            || s.controlCenter || s.spotlight || s.calculator || s.dashboard
+            || s.launcher || s.session || s.sidebar
+            || s.settings || s.clock || s.clipboard || s.emoji || s.keyhelp
+            || s.display || s.siri || s.writing || s.translate || s.dictation
+            || s.earbuds || s.agentos || s.annotate
+            || panels.popouts.hasCurrent
+            || panels.notifications.height > 0;
+    }
+    readonly property bool liveSceneActive: Glass.clear && root.panelOpen && !root.hasFullscreen && !(UPower.onBattery && Glass.ecoOnBattery)
+
+    function captureWindowsOnce(): void {
+        if (!Glass.clear)
+            return;
+        const n = liveWinsRepeater.count;
+        for (let i = 0; i < n; i++) {
+            const item = liveWinsRepeater.itemAt(i);
+            if (item)
+                item.grabFrame();
+        }
+        sceneRefresh.restart();
+    }
+
+    onPanelOpenChanged: {
+        if (panelOpen)
+            captureWindowsOnce();
+    }
+
     Item {
         id: wallpaperSrc
 
@@ -637,6 +700,84 @@ StyledWindow {
                 autoPlay: true
             }
         }
+
+        // Fenêtres ouvertes composées par-dessus le fond d'écran pour que tout panneau
+        // (Dynamic Island, Centre de contrôle, Spotlight, Dock, Nexus…) réfracte l'image
+        // nette réelle des applications dessous comme sur iOS 27 / macOS 27.
+        Repeater {
+            id: liveWinsRepeater
+
+            model: root.visibleWindows
+
+            Item {
+                id: winSceneItem
+
+                required property var modelData
+                readonly property var toplevel: modelData.toplevel
+                readonly property var ipc: toplevel?.lastIpcObject ?? ({})
+                readonly property bool ready: winCapture.hasContent && width > 0 && height > 0
+
+                function grabFrame(): void {
+                    if (!winCapture.live && winCapture.captureSource)
+                        winCapture.captureFrame();
+                }
+
+                x: (ipc.at?.[0] ?? 0) - (root.monitor?.x ?? 0)
+                y: (ipc.at?.[1] ?? 0) - (root.monitor?.y ?? 0)
+                width: Math.max(0, ipc.size?.[0] ?? 0)
+                height: Math.max(0, ipc.size?.[1] ?? 0)
+                z: {
+                    const order = Math.max(0, 100 - (ipc.focusHistoryID ?? 50));
+                    if (modelData.special)
+                        return 600 + order;
+                    if (ipc.pinned)
+                        return 500 + order;
+                    if ((ipc.fullscreen ?? 0) > 0)
+                        return 400 + order;
+                    if (ipc.floating)
+                        return 200 + order;
+                    return 10 + order;
+                }
+
+                onXChanged: sceneTrigger.restart()
+                onYChanged: sceneTrigger.restart()
+                onWidthChanged: sceneTrigger.restart()
+                onHeightChanged: sceneTrigger.restart()
+                onZChanged: sceneRefresh.restart()
+                Component.onCompleted: sceneTrigger.restart()
+                Component.onDestruction: sceneRefresh.restart()
+
+                Connections {
+                    target: winSceneItem.toplevel
+
+                    function onTitleChanged(): void {
+                        sceneTrigger.restart();
+                    }
+                }
+
+                ClippingRectangle {
+                    anchors.fill: parent
+                    radius: (winSceneItem.ipc.fullscreen ?? 0) > 0 ? 0 : 15
+                    color: "transparent"
+
+                    ScreencopyView {
+                        id: winCapture
+
+                        anchors.fill: parent
+                        paintCursor: false
+                        captureSource: Glass.clear ? (winSceneItem.toplevel?.wayland ?? null) : null // qmllint disable unresolved-type
+                        live: root.liveSceneActive
+                        constraintSize.width: Math.max(1, Math.round(winSceneItem.width * wallpaperImg.resScale))
+                        constraintSize.height: Math.max(1, Math.round(winSceneItem.height * wallpaperImg.resScale))
+
+                        onHasContentChanged: {
+                            sceneRefresh.restart();
+                            maskRefresh.restart();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     ShaderEffectSource {
@@ -662,10 +803,25 @@ StyledWindow {
             }
         }
 
-        // Fond animé vu à travers le verre : 12 images/s suffisent (flou + lentille) et
-        // coûtent bien moins que de recalculer le verre à chaque image de la vidéo
+        // Panneau ouvert / survolé : réfraction temps réel fluide (~24 i/s) des fenêtres sous le verre
         Timer {
-            running: wallpaperVid.ready
+            running: root.liveSceneActive && liveWinsRepeater.count > 0
+            repeat: true
+            interval: 42
+            onTriggered: wallpaperTex.scheduleUpdate()
+        }
+
+        // Au repos sur secteur : synchronisation douce de l'île et du Dock (0 FPS sur batterie)
+        Timer {
+            running: Glass.clear && !root.panelOpen && !root.hasFullscreen && !UPower.onBattery && liveWinsRepeater.count > 0
+            repeat: true
+            interval: 2200
+            onTriggered: root.captureWindowsOnce()
+        }
+
+        // Fond animé vu à travers le verre : 12 images/s suffisent
+        Timer {
+            running: wallpaperVid.ready && !root.liveSceneActive
             repeat: true
             interval: 83
             onTriggered: wallpaperTex.scheduleUpdate()
@@ -681,8 +837,27 @@ StyledWindow {
         }
     }
 
-    // Emplacement des fenêtres de cet écran (bureau actif + bureau spécial ouvert) :
-    // le verre « iOS » ne réfracte le fond d'écran que là où aucune fenêtre n'est dessous.
+    // Déclenche une capture ponctuelle après mouvement/changement de fenêtre (0 % CPU continu)
+    Timer {
+        id: sceneTrigger
+
+        interval: 90
+        onTriggered: root.captureWindowsOnce()
+    }
+
+    Timer {
+        id: sceneRefresh
+
+        interval: 60
+        onTriggered: {
+            if (Glass.ios)
+                wallpaperTex.scheduleUpdate();
+        }
+    }
+
+    // Masque bi-canal des fenêtres :
+    // - canal R = présence d'une fenêtre (micro-polissage optique de lecture au centre, bord 100 % net)
+    // - canal G = fenêtre non encore capturée (repli sur le flou Hyprland sans flash du fond d'écran)
     Item {
         id: windowMask
 
@@ -690,30 +865,27 @@ StyledWindow {
         visible: false
 
         Repeater {
-            model: {
-                if (!Glass.ios || !root.monitor)
-                    return [];
-                const wins = [...(root.monitor.activeWorkspace?.toplevels.values ?? [])];
-                const special = root.monitor.lastIpcObject.specialWorkspace?.name;
-                if (special)
-                    wins.push(...(Hypr.workspaces.values.find(ws => ws.name === special)?.toplevels.values ?? []));
-                return wins;
-            }
+            model: root.visibleWindows
 
             Rectangle {
                 required property var modelData
-                readonly property var ipc: modelData.lastIpcObject
+                required property int index
+                readonly property var ipc: modelData.toplevel?.lastIpcObject ?? ({})
+                readonly property Item sceneItem: liveWinsRepeater.count > index ? liveWinsRepeater.itemAt(index) : null
+                readonly property bool captured: Glass.clear && (sceneItem?.ready ?? false)
 
-                x: (ipc.at?.[0] ?? 0) - root.monitor.x
-                y: (ipc.at?.[1] ?? 0) - root.monitor.y
-                width: ipc.size?.[0] ?? 0
-                height: ipc.size?.[1] ?? 0
-                color: "white"
+                x: (ipc.at?.[0] ?? 0) - (root.monitor?.x ?? 0)
+                y: (ipc.at?.[1] ?? 0) - (root.monitor?.y ?? 0)
+                width: Math.max(0, ipc.size?.[0] ?? 0)
+                height: Math.max(0, ipc.size?.[1] ?? 0)
+                radius: (ipc.fullscreen ?? 0) > 0 ? 0 : 15
+                color: Qt.rgba(1, captured ? 0 : 1, 0, 1)
 
                 onXChanged: maskRefresh.restart()
                 onYChanged: maskRefresh.restart()
                 onWidthChanged: maskRefresh.restart()
                 onHeightChanged: maskRefresh.restart()
+                onCapturedChanged: maskRefresh.restart()
                 Component.onCompleted: maskRefresh.restart()
                 Component.onDestruction: maskRefresh.restart()
             }
@@ -739,7 +911,7 @@ StyledWindow {
     Timer {
         id: maskRefresh
 
-        interval: 80
+        interval: 55
         onTriggered: {
             if (Glass.ios)
                 windowMaskTex.scheduleUpdate();
@@ -751,10 +923,16 @@ StyledWindow {
 
         function onFocusedWorkspaceChanged(): void {
             maskRefresh.restart();
+            sceneTrigger.restart();
         }
 
         function onActiveWsIdChanged(): void {
             maskRefresh.restart();
+            sceneTrigger.restart();
+        }
+
+        function onActiveToplevelChanged(): void {
+            sceneTrigger.restart();
         }
     }
 
@@ -763,6 +941,7 @@ StyledWindow {
 
         function onValuesChanged(): void {
             maskRefresh.restart();
+            sceneTrigger.restart();
         }
     }
 
@@ -771,6 +950,7 @@ StyledWindow {
 
         function onActiveWorkspaceChanged(): void {
             maskRefresh.restart();
+            sceneTrigger.restart();
         }
     }
 
@@ -781,17 +961,17 @@ StyledWindow {
         ShaderEffect {
             // Uniformes du style iOS (ignorés par le shader classique)
             readonly property vector4d zone: Qt.vector4d(bar.implicitWidth, Island.hideTopBorder ? 0 : root.borderThickness, root.borderThickness, root.borderThickness)
-            readonly property real refraction: wallpaperImg.status === Image.Ready ? 1 : 0
+            readonly property real refraction: (wallpaperImg.status === Image.Ready || liveWinsRepeater.count > 0) ? 1 : 0
             readonly property real thickAlpha: Glass.thickAlpha
             readonly property real unknownBg: 0
             readonly property real clearGlass: Glass.clear ? 1 : 0
-            readonly property real clearVeil: Glass.strength(Colours.light ? 0.26 : 0.22)
+            readonly property real clearVeil: Glass.strength(Colours.light ? 0.20 : 0.15)
             readonly property var wallpaper: wallpaperTex
             readonly property var windows: windowMaskTex
 
             readonly property vector2d texel: Qt.vector2d(1 / Math.max(1, width), 1 / Math.max(1, height))
             readonly property vector3d tint: Qt.vector3d(root.surfaceColour.r, root.surfaceColour.g, root.surfaceColour.b)
-            readonly property real tintAlpha: Glass.strength(Glass.ios ? (Colours.light ? 0.24 : 0.16) : Colours.light ? 0.48 : 0.38)
+            readonly property real tintAlpha: Glass.strength(Glass.ios ? (Colours.light ? 0.20 : 0.14) : Colours.light ? 0.48 : 0.38)
             readonly property real light: Colours.light ? 1.22 : 1.05
             // Ombre portée maintenue sous ignore_alpha (0.10) pour éviter tout halo de flou Hyprland ;
             // coupée sur batterie (hors ultra) → sortie shader en 1 lecture sur 90 %+ de l'écran.
