@@ -21,6 +21,7 @@ CONFIG_FILES = [
     "power.json",
     "lang.json",
     "cli.json",
+    "user-config.fish",
 ]
 
 STATE_FILES = [

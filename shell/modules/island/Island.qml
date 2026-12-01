@@ -2061,8 +2061,7 @@ Item {
     onChargingChanged: {
         if (!UPower.displayDevice.ready || !UPower.displayDevice.isLaptopBattery)
             return;
-        if (!battProc.running)
-            battProc.running = true;
+        SystemWatch.refreshNow();
         if (pulse === "charge") {
             // Laisse la vue précédente s'effacer avant d'afficher la nouvelle
             pulse = "";
