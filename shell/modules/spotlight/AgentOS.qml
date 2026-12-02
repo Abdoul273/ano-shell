@@ -79,12 +79,16 @@ Item {
     property bool applyingModel: false
     property string pickedEffort: ""
     property string modelFilterText: ""
-    property var chatHistory: [] // [{ role: "user"|"ai", text: "", executed: [] }]
+    property var chatHistory: [] // [{ role: "user"|"ai", text: "", executed: [], source: "text"|"voice" }]
     property bool aiThinking: false
     property bool aiHiddenOverlay: false
     property string aiStreamStatus: ""
     property var aiStreamBadges: []
+    property var aiStreamPlan: []
     property bool aiDoneReceived: false
+    property bool voiceDocked: false
+    property bool voiceHiddenOverlay: false
+    property bool termAutoScroll: true
     property bool sendingDirect: false
     property bool dictating: false
     property string toastMsg: ""
@@ -552,8 +556,55 @@ Item {
             closeProjectPicker();
         else if (modelPickerOpen)
             closeModelPicker();
-        else
+        else if (Agents.voiceActive && Agents.voicePhase === "speaking") {
+            Agents.interruptVoice();
+            flashToast(I18n.tr("Parole Katana interrompue"));
+        } else
             close();
+    }
+
+    function openKatanaVoice(): void {
+        const cwd = currentProject?.cwd ?? "";
+        voiceDocked = false;
+        viewTab = 2;
+        Agents.openVoice(cwd);
+    }
+
+    function toggleKatanaVoice(): void {
+        if (Agents.voiceActive) {
+            Agents.closeVoice();
+            flashToast(I18n.tr("Katana Live fermé"));
+        } else {
+            openKatanaVoice();
+        }
+    }
+
+    function fmtDurationMs(ms: var): string {
+        const n = Number(ms ?? 0);
+        if (!isFinite(n) || n <= 0)
+            return "";
+        if (n < 1000)
+            return `${Math.round(n)} ms`;
+        return `${(n / 1000).toFixed(1).replace(".", ",")} s`;
+    }
+
+    function runQuickAction(kind: string): void {
+        const projName = currentProject?.name ?? "";
+        if (kind === "voice") {
+            openKatanaVoice();
+        } else if (kind === "screen") {
+            askCommander(I18n.tr("Inspecte mon écran actuel et dis-moi ce que tu vois ainsi que les actions utiles."));
+        } else if (kind === "fleet") {
+            askCommander(I18n.tr("Fais-moi un bilan synthétique de l'état de mon escouade et de mes agents en cours."));
+        } else if (kind === "git") {
+            askCommander(projName
+                ? I18n.tr("Inspecte l'état Git et résume le diff en cours du projet %1.").arg(projName)
+                : I18n.tr("Inspecte l'état Git et résume le diff du projet courant."));
+        } else if (kind === "audit") {
+            askCommander(projName
+                ? I18n.tr("Audite rapidement le dépôt %1 et remonte les bugs, risques ou améliorations prioritaires.").arg(projName)
+                : I18n.tr("Audite rapidement le dépôt courant et remonte les bugs ou améliorations prioritaires."));
+        }
     }
 
     function openProjectPicker(): void {
@@ -612,14 +663,17 @@ Item {
         if (!msg || aiThinking)
             return;
         const next = chatHistory.slice(-18);
-        next.push({ role: "user", text: msg, executed: [] });
+        next.push({ role: "user", text: msg, executed: [], source: "text" });
         chatHistory = next;
         viewTab = 2;
+        if (Agents.voiceActive && !voiceDocked)
+            voiceDocked = true;
         aiThinking = true;
         aiHiddenOverlay = false;
         aiDoneReceived = false;
         aiStreamStatus = I18n.tr("Analyse de ta flotte…");
         aiStreamBadges = [];
+        aiStreamPlan = [];
         const cwd = currentProject?.cwd ?? "";
         commanderProc.command = cwd
             ? [root.agentsBin, "commander", "--stream", "--cwd", cwd, msg]
@@ -643,11 +697,13 @@ Item {
         next.push({
             role: "ai",
             text: I18n.tr("Ordre interrompu par l'utilisateur."),
-            executed: aiStreamBadges
+            executed: aiStreamBadges,
+            source: "text"
         });
         chatHistory = next;
         aiStreamStatus = "";
         aiStreamBadges = [];
+        aiStreamPlan = [];
         flashToast(I18n.tr("Ordre Katana AI annulé"));
     }
 
@@ -693,6 +749,10 @@ Item {
         if (dockTarget === "ai") {
             if (!msg) {
                 viewTab = 2;
+                return;
+            }
+            if (Agents.voiceActive && Agents.voiceConnected && !root.voiceDocked) {
+                Agents.sendVoiceText(msg);
                 return;
             }
             askCommander(msg);
@@ -754,6 +814,8 @@ Item {
     implicitHeight: Math.min(700, Math.max(570, Math.round((screen?.height ?? 1080) * 0.66)))
 
     Behavior on morph {
+        enabled: Motion.enabled
+
         NumberAnimation {
             duration: root.shown ? 560 : 340
             easing.type: root.shown ? Easing.OutBack : Easing.InOutCubic
@@ -797,6 +859,8 @@ Item {
     onProjectIdxChanged: {
         if (shown && viewTab === 3)
             refreshWorktrees();
+        if (Agents.voiceActive)
+            Agents.setVoiceCwd(currentProject?.cwd ?? "");
     }
 
     onSelectedIdChanged: {
@@ -823,6 +887,8 @@ Item {
     }
 
     onViewTabChanged: {
+        if (Agents.voiceActive && !voiceDocked && viewTab !== 2)
+            voiceDocked = true;
         if (viewTab === 1) {
             refreshDetail();
             if (inspectorTab === 1)
@@ -844,6 +910,40 @@ Item {
         function onListChanged(): void {
             if (root.shown && root.viewTab === 0)
                 canvasWires.requestPaint();
+        }
+
+        function onVoiceHistorySynced(entry: var): void {
+            if (!entry || !entry.text)
+                return;
+            const next = root.chatHistory.slice(-19);
+            const last = next.length > 0 ? next[next.length - 1] : null;
+            if (!(last && last.role === entry.role && last.text === entry.text && last.source === "voice")) {
+                next.push({
+                    role: entry.role === "ai" || entry.role === "assistant" ? "ai" : "user",
+                    text: String(entry.text || ""),
+                    executed: Array.isArray(entry.executed) ? entry.executed : [],
+                    source: "voice"
+                });
+                root.chatHistory = next;
+            }
+        }
+
+        function onVoiceHistoryTickChanged(): void {
+            if (root.shown && !root.aiThinking)
+                root.refreshHistory();
+        }
+
+        function onVoiceOverlayChanged(hide: bool): void {
+            if (hide) {
+                if (root.screenState && root.screenState.agentos) {
+                    root.voiceHiddenOverlay = true;
+                    root.screenState.agentos = false;
+                }
+            } else if (root.voiceHiddenOverlay) {
+                root.voiceHiddenOverlay = false;
+                if (root.screenState)
+                    root.screenState.agentos = true;
+            }
         }
     }
 
@@ -1089,36 +1189,67 @@ Item {
                 } catch (e) {
                     return;
                 }
-                if (ev.event === "overlay_hide") {
+                const evKind = ev.event || ev.type || "";
+                if (evKind === "overlay_hide") {
                     if (root.screenState && root.screenState.agentos) {
                         root.aiHiddenOverlay = true;
                         root.screenState.agentos = false;
                     }
-                } else if (ev.event === "overlay_show") {
+                } else if (evKind === "overlay_show") {
                     if (root.aiHiddenOverlay) {
                         root.aiHiddenOverlay = false;
                         if (root.screenState)
                             root.screenState.agentos = true;
                     }
-                } else if (ev.event === "status") {
+                } else if (evKind === "status") {
                     root.aiStreamStatus = ev.text || "";
-                } else if (ev.event === "tool_start") {
+                } else if (evKind === "progress") {
+                    root.aiStreamStatus = ev.text || ev.tool || root.aiStreamStatus;
+                } else if (evKind === "plan") {
+                    root.aiStreamPlan = Array.isArray(ev.steps) ? ev.steps : [];
+                } else if (evKind === "tool_start") {
                     root.aiStreamStatus = ev.label || ev.name || "";
-                } else if (ev.event === "tool_done") {
+                } else if (evKind === "tool_done" || evKind === "tool_end") {
                     const nextB = root.aiStreamBadges.slice();
-                    nextB.push({
-                        type: ev.type || "",
-                        ok: !!ev.ok,
-                        label: ev.label || "",
-                        agent_id: ev.agent_id || "",
-                        kind: ev.kind || "",
-                        cwd: ev.cwd || ""
-                    });
+                    const msVal = Number(ev.ms ?? 0);
+                    const bLabel = ev.label || ev.summary || ev.name || "";
+                    const bName = ev.name || "";
+                    // Fusionne si tool_done + tool_end arrivent pour le même outil (même en parallèle)
+                    let matchIdx = -1;
+                    if (evKind === "tool_end") {
+                        for (let i = nextB.length - 1; i >= 0; i--) {
+                            if ((bName && nextB[i].name === bName) || (bLabel && nextB[i].label === bLabel)) {
+                                matchIdx = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (matchIdx >= 0) {
+                        nextB[matchIdx] = Object.assign({}, nextB[matchIdx], {
+                            name: bName || nextB[matchIdx].name || "",
+                            ok: ev.ok !== undefined ? !!ev.ok : nextB[matchIdx].ok,
+                            ms: isFinite(msVal) && msVal > 0 ? msVal : (nextB[matchIdx].ms ?? 0),
+                            summary: ev.summary || nextB[matchIdx].summary || ""
+                        });
+                    } else {
+                        nextB.push({
+                            type: ev.type || "",
+                            name: bName,
+                            ok: !!ev.ok,
+                            label: bLabel,
+                            summary: ev.summary || "",
+                            ms: isFinite(msVal) ? msVal : 0,
+                            agent_id: ev.agent_id || "",
+                            kind: ev.kind || "",
+                            cwd: ev.cwd || ""
+                        });
+                    }
                     root.aiStreamBadges = nextB;
-                } else if (ev.event === "done") {
+                } else if (evKind === "done") {
                     root.aiDoneReceived = true;
                     root.aiThinking = false;
                     root.aiStreamStatus = "";
+                    root.aiStreamPlan = [];
                     if (root.aiHiddenOverlay) {
                         root.aiHiddenOverlay = false;
                         if (root.screenState)
@@ -1128,7 +1259,8 @@ Item {
                     next.push({
                         role: "ai",
                         text: ev.reply || I18n.tr("Réponse reçue."),
-                        executed: ev.executed ?? root.aiStreamBadges
+                        executed: ev.executed ?? root.aiStreamBadges,
+                        source: "text"
                     });
                     root.chatHistory = next;
                     root.aiStreamBadges = [];
@@ -1144,11 +1276,13 @@ Item {
             if (root.aiThinking && !root.aiDoneReceived) {
                 root.aiThinking = false;
                 root.aiStreamStatus = "";
+                root.aiStreamPlan = [];
                 const next = root.chatHistory.slice(-18);
                 next.push({
                     role: "ai",
                     text: I18n.tr("Erreur de réponse du Commandant IA."),
-                    executed: root.aiStreamBadges
+                    executed: root.aiStreamBadges,
+                    source: "text"
                 });
                 root.chatHistory = next;
                 root.aiStreamBadges = [];
@@ -1307,6 +1441,10 @@ Item {
     Shortcut { enabled: root.shown; sequence: "Ctrl+4"; onActivated: root.viewTab = 3 }
     Shortcut { enabled: root.shown; sequence: "Ctrl+P"; onActivated: root.projectPickerOpen ? root.closeProjectPicker() : root.openProjectPicker() }
     Shortcut { enabled: root.shown; sequence: "Ctrl+Space"; onActivated: root.toggleDictation() }
+    Shortcut { enabled: root.shown; sequence: "Alt+V"; onActivated: root.toggleKatanaVoice() }
+    Shortcut { enabled: root.shown && Agents.voiceActive; sequence: "Alt+M"; onActivated: Agents.toggleVoiceMic() }
+    Shortcut { enabled: root.shown && Agents.voiceActive; sequence: "Alt+X"; onActivated: Agents.interruptVoice() }
+    Shortcut { enabled: root.shown && Agents.voiceActive; sequence: "Alt+L"; onActivated: root.voiceDocked = !root.voiceDocked }
     Shortcut { enabled: root.shown; sequence: "Alt+1"; onActivated: { root.dockTarget = "ai"; dockInput.forceActiveFocus(); } }
     Shortcut { enabled: root.shown; sequence: "Alt+2"; onActivated: { root.dockTarget = Agents.launchKinds[0]; dockInput.forceActiveFocus(); } }
     Shortcut { enabled: root.shown; sequence: "Alt+3"; onActivated: { root.dockTarget = Agents.launchKinds[1]; dockInput.forceActiveFocus(); } }
@@ -1664,22 +1802,104 @@ Item {
                     }
                 }
 
-                // Bouton Dictée vocale intégrée dans Agent OS (Voice-First façon Katana)
+                // Bouton Katana Live (Mode Vocal temps réel Gemini Live façon Antigravity App)
+                Rectangle {
+                    id: hdrVoiceLiveBtn
+
+                    readonly property color vTint: Agents.voiceActive ? Agents.voicePhaseColour(Agents.voicePhase) : root.aiTint
+
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: hdrVoiceLiveRow.implicitWidth + 18
+                    height: 30
+                    radius: 15
+                    scale: hdrVoiceLiveArea.pressed ? 0.95 : 1
+                    color: Agents.voiceActive
+                        ? Qt.alpha(vTint, hdrVoiceLiveArea.containsMouse ? 0.34 : 0.24)
+                        : Qt.alpha(root.aiTint, hdrVoiceLiveArea.containsMouse ? 0.26 : 0.14)
+                    border.width: Agents.voiceActive ? 1.0 : 0.6
+                    border.color: Qt.alpha(vTint, Agents.voiceActive ? 0.8 : 0.48)
+
+                    Behavior on scale {
+                        enabled: Motion.enabled
+                        NumberAnimation { duration: 100 }
+                    }
+
+                    Row {
+                        id: hdrVoiceLiveRow
+
+                        anchors.centerIn: parent
+                        spacing: 5
+
+                        Rectangle {
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: Agents.voiceActive
+                            width: 7
+                            height: 7
+                            radius: 3.5
+                            color: hdrVoiceLiveBtn.vTint
+
+                            SequentialAnimation on opacity {
+                                running: Motion.enabled && root.shown && Agents.voiceActive
+                                loops: Animation.Infinite
+
+                                NumberAnimation { from: 1.0; to: 0.35; duration: 650 }
+                                NumberAnimation { from: 0.35; to: 1.0; duration: 650 }
+                            }
+                        }
+
+                        MaterialIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Agents.voiceActive ? (Agents.voicePhase === "speaking" ? "graphic_eq" : (Agents.voiceMicOn ? "mic" : "mic_off")) : "graphic_eq"
+                            color: hdrVoiceLiveBtn.vTint
+                            fontStyle: Tokens.font.icon.size(14).build()
+                            fill: 1
+                        }
+
+                        StyledText {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Agents.voiceActive ? Agents.voicePhaseLabel(Agents.voicePhase) : I18n.tr("Katana Live")
+                            color: root.fg
+                            font.pointSize: 7.7
+                            font.weight: Font.Black
+                        }
+                    }
+
+                    MouseArea {
+                        id: hdrVoiceLiveArea
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (!Agents.voiceActive) {
+                                root.openKatanaVoice();
+                            } else if (root.voiceDocked) {
+                                root.voiceDocked = false;
+                                root.viewTab = 2;
+                            } else {
+                                Agents.closeVoice();
+                                root.flashToast(I18n.tr("Katana Live fermé"));
+                            }
+                        }
+                    }
+                }
+
+                // Bouton Dictée vocale rapide dans le champ actif (Ctrl+Espace)
                 Rectangle {
                     anchors.verticalCenter: parent.verticalCenter
                     width: 30
                     height: 30
                     radius: 15
-                    color: root.dictating ? Qt.alpha(root.red, 0.34) : Qt.alpha(root.aiTint, voiceArea.containsMouse ? 0.26 : 0.14)
+                    color: root.dictating ? Qt.alpha(root.red, 0.34) : Qt.alpha(root.fg, voiceArea.containsMouse ? 0.16 : 0.07)
                     border.width: root.dictating ? 1 : 0.5
-                    border.color: root.dictating ? Qt.alpha(root.red, 0.8) : Qt.alpha(root.aiTint, 0.44)
+                    border.color: root.dictating ? Qt.alpha(root.red, 0.8) : Qt.alpha(root.fg, 0.16)
 
                     MaterialIcon {
                         anchors.centerIn: parent
-                        text: root.dictating ? "stop" : "mic"
-                        color: root.dictating ? root.red : root.aiTint
+                        text: root.dictating ? "stop" : "keyboard_voice"
+                        color: root.dictating ? root.red : root.fgDim
                         fontStyle: Tokens.font.icon.size(15).build()
-                        fill: 1
+                        fill: root.dictating ? 1 : 0
                     }
 
                     MouseArea {
@@ -1830,7 +2050,7 @@ Item {
 
                 Column {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: parent.width - (permBanner.totalPerms > 1 ? 96 : 34)
+                    width: Math.max(80, parent.width - (permBanner.totalPerms > 1 ? 104 : 36))
                     spacing: 1
 
                     StyledText {
@@ -1883,13 +2103,215 @@ Item {
             }
         }
 
-        // ── 3. ZONE CENTRALE (Canvas / Cockpit / Commandant / Escouade) ──
+        // ── 2b. BANDEAU VOCAL KATANA LIVE DOCKÉ (permet de voir Canvas/Cockpit/Terminal en parlant) ──
+        Rectangle {
+            id: voiceDockedBar
+
+            readonly property color vTint: Agents.voicePhaseColour(Agents.voicePhase)
+            readonly property real vLevel: Agents.voicePhase === "speaking" ? Agents.voiceOutputLevel : Agents.voiceInputLevel
+
+            visible: Agents.voiceActive && root.voiceDocked
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: permBanner.bottom
+            anchors.leftMargin: 22
+            anchors.rightMargin: 22
+            anchors.topMargin: visible ? 8 : 0
+            height: visible ? 48 : 0
+            radius: 16
+            color: Qt.alpha(vTint, Colours.light ? 0.13 : 0.16)
+            border.width: 0.75
+            border.color: Qt.alpha(vTint, 0.48)
+
+            Row {
+                anchors.left: parent.left
+                anchors.right: dockedVoiceBtns.left
+                anchors.leftMargin: 12
+                anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 10
+
+                // Mini orbe réactif docké
+                Item {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 30
+                    height: 30
+
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 24 + voiceDockedBar.vLevel * 10
+                        height: width
+                        radius: width / 2
+                        color: Qt.alpha(voiceDockedBar.vTint, 0.28)
+                    }
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 22
+                        height: 22
+                        radius: 11
+                        color: Qt.alpha(voiceDockedBar.vTint, 0.85)
+
+                        MaterialIcon {
+                            anchors.centerIn: parent
+                            text: Agents.voicePhase === "speaking" ? "graphic_eq" : (Agents.voicePhase === "tool" ? "build" : (Agents.voiceMicOn ? "mic" : "mic_off"))
+                            color: "#ffffff"
+                            fontStyle: Tokens.font.icon.size(13).build()
+                            fill: 1
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            root.voiceDocked = false;
+                            root.viewTab = 2;
+                        }
+                    }
+                }
+
+                Column {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(80, parent.width - 42)
+                    spacing: 1
+
+                    Row {
+                        spacing: 6
+
+                        StyledText {
+                            text: "KATANA LIVE"
+                            color: voiceDockedBar.vTint
+                            font.pointSize: 7.0
+                            font.weight: Font.Black
+                            font.letterSpacing: 0.7
+                        }
+                        StyledText {
+                            text: `· ${Agents.voicePhaseLabel(Agents.voicePhase)}`
+                            color: root.fg
+                            font.pointSize: 7.6
+                            font.weight: Font.Bold
+                        }
+                        StyledText {
+                            visible: Agents.voiceActiveTools.length > 0 && Agents.voiceActiveTools[Agents.voiceActiveTools.length - 1].status === "running"
+                            text: `· ${Agents.voiceActiveTools.length > 0 ? Agents.voiceActiveTools[Agents.voiceActiveTools.length - 1].label : ""}`
+                            color: root.orange
+                            font.pointSize: 7.4
+                            font.weight: Font.DemiBold
+                        }
+                    }
+
+                    StyledText {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: Agents.voiceError
+                            ? `✕ ${Agents.voiceError}`
+                            : (Agents.voicePartialAssistant || Agents.voicePartialUser || I18n.tr("Parle librement tout en explorant ton Studio…"))
+                        color: Agents.voiceError ? root.red : root.fgDim
+                        font.pointSize: 7.8
+                    }
+                }
+            }
+
+            Row {
+                id: dockedVoiceBtns
+
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 6
+
+                // Micro / PTT dans le bandeau docké
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: dMicRow.implicitWidth + 14
+                    height: 26
+                    radius: 13
+                    color: Agents.voiceMicOn ? Qt.alpha("#38bdf8", 0.24) : Qt.alpha(root.fg, dMicArea.containsMouse ? 0.16 : 0.08)
+                    border.width: 0.6
+                    border.color: Agents.voiceMicOn ? Qt.alpha("#38bdf8", 0.65) : Qt.alpha(root.fg, 0.2)
+
+                    Row {
+                        id: dMicRow
+
+                        anchors.centerIn: parent
+                        spacing: 4
+
+                        MaterialIcon {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Agents.voiceMicOn ? "mic" : "mic_off"
+                            color: Agents.voiceMicOn ? "#38bdf8" : root.fgDim
+                            fontStyle: Tokens.font.icon.size(13).build()
+                            fill: 1
+                        }
+                        StyledText {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Agents.voiceMode === "ptt"
+                                ? I18n.tr("Maintenir")
+                                : (Agents.voiceMicOn ? I18n.tr("Micro") : I18n.tr("Muet"))
+                            color: root.fg
+                            font.pointSize: 7.2
+                            font.weight: Font.Bold
+                        }
+                    }
+
+                    MouseArea {
+                        id: dMicArea
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onPressed: {
+                            if (Agents.voiceMode === "ptt")
+                                Agents.setVoiceMic(true);
+                        }
+                        onReleased: {
+                            if (Agents.voiceMode === "ptt")
+                                Agents.setVoiceMic(false);
+                        }
+                        onCanceled: {
+                            if (Agents.voiceMode === "ptt")
+                                Agents.setVoiceMic(false);
+                        }
+                        onClicked: {
+                            if (Agents.voiceMode !== "ptt")
+                                Agents.toggleVoiceMic();
+                        }
+                    }
+                }
+
+                ActionChip {
+                    visible: Agents.voicePhase === "speaking" || Agents.voicePhase === "tool"
+                    label: I18n.tr("Interrompre")
+                    icon: "front_hand"
+                    tint: root.orange
+                    filled: true
+                    onClicked: Agents.interruptVoice()
+                }
+                ActionChip {
+                    label: I18n.tr("Orbe")
+                    icon: "open_in_full"
+                    tint: voiceDockedBar.vTint
+                    onClicked: {
+                        root.voiceDocked = false;
+                        root.viewTab = 2;
+                    }
+                }
+                ActionChip {
+                    label: I18n.tr("Fermer")
+                    icon: "close"
+                    tint: root.red
+                    onClicked: Agents.closeVoice()
+                }
+            }
+        }
+
+        // ── 3. ZONE CENTRALE (Canvas / Cockpit / Commandant / Escouade / Scène Vocale Katana Live) ──
         Item {
             id: workArea
 
             anchors.left: parent.left
             anchors.right: parent.right
-            anchors.top: permBanner.bottom
+            anchors.top: voiceDockedBar.bottom
             anchors.bottom: commandDock.top
             anchors.leftMargin: 20
             anchors.rightMargin: 20
@@ -3362,12 +3784,24 @@ Item {
                                             }
                                         }
 
-                                        // Actions contextuelles droite (Copier / Rafraîchir)
+                                        // Actions contextuelles droite (Auto-scroll / Copier / Rafraîchir)
                                         Row {
                                             anchors.right: parent.right
                                             anchors.verticalCenter: parent.verticalCenter
                                             spacing: 5
 
+                                            ActionChip {
+                                                visible: root.inspectorTab === 1
+                                                label: I18n.tr("Auto-scroll")
+                                                icon: "vertical_align_bottom"
+                                                tint: root.termAutoScroll ? root.green : root.fg
+                                                filled: root.termAutoScroll
+                                                onClicked: {
+                                                    root.termAutoScroll = !root.termAutoScroll;
+                                                    if (root.termAutoScroll && termFlick.contentHeight > termFlick.height)
+                                                        termFlick.contentY = termFlick.contentHeight - termFlick.height;
+                                                }
+                                            }
                                             ActionChip {
                                                 visible: root.inspectorTab === 1 && root.screenData.ok && (root.screenData.text?.length ?? 0) > 0
                                                 label: I18n.tr("Copier")
@@ -3569,8 +4003,13 @@ Item {
                                                 clip: true
                                                 boundsBehavior: Flickable.StopAtBounds
 
+                                                onMovementStarted: root.termAutoScroll = false
+                                                onMovementEnded: {
+                                                    if (contentY >= contentHeight - height - 18)
+                                                        root.termAutoScroll = true;
+                                                }
                                                 onContentHeightChanged: {
-                                                    if (contentHeight > height)
+                                                    if (root.termAutoScroll && contentHeight > height)
                                                         contentY = contentHeight - height;
                                                 }
 
@@ -4037,18 +4476,26 @@ Item {
                         }
 
                         Row {
-                            visible: root.chatHistory.length > 0
                             anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
                             spacing: 6
 
                             ActionChip {
+                                label: Agents.voiceActive ? I18n.tr("Orbe Live") : I18n.tr("Parler à Katana")
+                                icon: "graphic_eq"
+                                tint: Agents.voiceActive ? Agents.voicePhaseColour(Agents.voicePhase) : root.aiTint
+                                filled: true
+                                onClicked: root.openKatanaVoice()
+                            }
+                            ActionChip {
+                                visible: root.chatHistory.length > 0
                                 label: I18n.tr("Copier tout")
                                 icon: "content_copy"
                                 tint: root.aiTint
                                 onClicked: root.copyChatTranscript()
                             }
                             ActionChip {
+                                visible: root.chatHistory.length > 0
                                 label: I18n.tr("Effacer")
                                 icon: "delete_sweep"
                                 tint: root.fg
@@ -4057,216 +4504,474 @@ Item {
                         }
                     }
 
-                    // Fil de discussion ou suggestions rapides
-                    Flickable {
-                        id: chatFlick
-
+                    // Fil de discussion unifié (Voix + Texte) ou actions rapides intelligentes
+                    Item {
                         width: parent.width
                         height: parent.height - 48
-                        contentWidth: width
-                        contentHeight: Math.max(height, chatCol.implicitHeight)
-                        clip: true
-                        boundsBehavior: Flickable.StopAtBounds
 
-                        onContentHeightChanged: {
-                            if (contentHeight > height)
-                                contentY = contentHeight - height;
-                        }
+                        Flickable {
+                            id: chatFlick
 
-                        Column {
-                            id: chatCol
+                            property bool autoFollow: true
 
-                            width: chatFlick.width
-                            spacing: 10
+                            anchors.fill: parent
+                            contentWidth: width
+                            contentHeight: Math.max(height, chatCol.implicitHeight)
+                            clip: true
+                            boundsBehavior: Flickable.StopAtBounds
 
-                            // Accueil + Suggestions rapides quand vide
+                            onMovementStarted: autoFollow = false
+                            onMovementEnded: autoFollow = contentY >= contentHeight - height - 24
+                            onContentHeightChanged: {
+                                if (autoFollow && contentHeight > height)
+                                    contentY = contentHeight - height;
+                            }
+
                             Column {
-                                visible: root.chatHistory.length === 0 && !root.aiThinking
-                                width: parent.width
-                                topPadding: 44
-                                spacing: 14
+                                id: chatCol
 
-                                StyledText {
-                                    anchors.horizontalCenter: parent.horizontalCenter
-                                    text: I18n.tr("Que veux-tu ordonner à tes agents ?")
-                                    color: root.fg
-                                    font.pointSize: 13
-                                    font.weight: Font.Bold
-                                }
+                                width: chatFlick.width
+                                spacing: 10
 
-                                Flow {
-                                    anchors.horizontalCenter: parent.horizontalCenter
-                                    width: Math.min(760, parent.width - 20)
-                                    spacing: 8
+                                // Accueil + Actions rapides intelligentes + Suggestions quand vide
+                                Column {
+                                    visible: root.chatHistory.length === 0 && !root.aiThinking
+                                    width: parent.width
+                                    topPadding: 20
+                                    spacing: 14
 
-                                    Repeater {
-                                        model: root.dynamicSuggestions
+                                    StyledText {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: I18n.tr("Que veux-tu ordonner à tes agents ?")
+                                        color: root.fg
+                                        font.pointSize: 13
+                                        font.weight: Font.Bold
+                                    }
 
-                                        Rectangle {
-                                            id: sugChip
+                                    // Actions rapides intelligentes en 1 clic
+                                    Flow {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        width: Math.min(820, parent.width - 20)
+                                        spacing: 8
 
-                                            required property string modelData
-                                            width: sugTxt.implicitWidth + 24
-                                            height: 34
-                                            radius: 17
-                                            scale: sugArea.pressed ? 0.96 : 1
-                                            color: Qt.alpha(root.aiTint, sugArea.containsMouse ? 0.22 : 0.1)
-                                            border.width: 0.6
-                                            border.color: Qt.alpha(root.aiTint, sugArea.containsMouse ? 0.56 : 0.28)
+                                        Repeater {
+                                            model: [
+                                                { id: "voice", icon: "graphic_eq", label: I18n.tr("Parler à Katana"), tint: "#c084fc", primary: true },
+                                                { id: "screen", icon: "screenshot_monitor", label: I18n.tr("Inspecter l'écran"), tint: "#38bdf8", primary: false },
+                                                { id: "fleet", icon: "groups", label: I18n.tr("État de l'escouade"), tint: "#32d74b", primary: false },
+                                                { id: "git", icon: "difference", label: I18n.tr("Diff Git du projet"), tint: "#ff9f0a", primary: false },
+                                                { id: "audit", icon: "bug_report", label: I18n.tr("Audit du dépôt"), tint: "#f472b6", primary: false }
+                                            ]
 
-                                            Behavior on scale { NumberAnimation { duration: 100 } }
+                                            Rectangle {
+                                                id: qaCard
 
-                                            StyledText {
-                                                id: sugTxt
+                                                required property var modelData
+                                                width: qaRow.implicitWidth + 22
+                                                height: 36
+                                                radius: 18
+                                                scale: qaArea.pressed ? 0.96 : 1
+                                                color: Qt.alpha(modelData.tint, qaArea.containsMouse ? 0.28 : (modelData.primary ? 0.22 : 0.12))
+                                                border.width: modelData.primary ? 0.9 : 0.6
+                                                border.color: Qt.alpha(modelData.tint, qaArea.containsMouse ? 0.78 : (modelData.primary ? 0.68 : 0.36))
 
-                                                anchors.centerIn: parent
-                                                text: sugChip.modelData
-                                                color: root.fg
-                                                font.pointSize: 8.1
-                                                font.weight: Font.Medium
+                                                Behavior on scale {
+                                                    enabled: Motion.enabled
+                                                    NumberAnimation { duration: 100 }
+                                                }
+
+                                                Row {
+                                                    id: qaRow
+
+                                                    anchors.centerIn: parent
+                                                    spacing: 6
+
+                                                    MaterialIcon {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: qaCard.modelData.icon
+                                                        color: qaCard.modelData.tint
+                                                        fontStyle: Tokens.font.icon.size(15).build()
+                                                        fill: 1
+                                                    }
+                                                    StyledText {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: qaCard.modelData.label
+                                                        color: root.fg
+                                                        font.pointSize: 8.2
+                                                        font.weight: Font.Bold
+                                                    }
+                                                }
+
+                                                MouseArea {
+                                                    id: qaArea
+
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: root.runQuickAction(qaCard.modelData.id)
+                                                }
                                             }
+                                        }
+                                    }
 
-                                            MouseArea {
-                                                id: sugArea
+                                    Flow {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        width: Math.min(780, parent.width - 20)
+                                        spacing: 8
 
-                                                anchors.fill: parent
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: root.askCommander(sugChip.modelData)
+                                        Repeater {
+                                            model: root.dynamicSuggestions
+
+                                            Rectangle {
+                                                id: sugChip
+
+                                                required property string modelData
+                                                width: sugTxt.implicitWidth + 24
+                                                height: 32
+                                                radius: 16
+                                                scale: sugArea.pressed ? 0.96 : 1
+                                                color: Qt.alpha(root.aiTint, sugArea.containsMouse ? 0.22 : 0.08)
+                                                border.width: 0.6
+                                                border.color: Qt.alpha(root.aiTint, sugArea.containsMouse ? 0.56 : 0.24)
+
+                                                Behavior on scale {
+                                                    enabled: Motion.enabled
+                                                    NumberAnimation { duration: 100 }
+                                                }
+
+                                                StyledText {
+                                                    id: sugTxt
+
+                                                    anchors.centerIn: parent
+                                                    text: sugChip.modelData
+                                                    color: root.fg
+                                                    font.pointSize: 7.9
+                                                    font.weight: Font.Medium
+                                                }
+
+                                                MouseArea {
+                                                    id: sugArea
+
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: root.askCommander(sugChip.modelData)
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
 
-                            // Messages de la conversation (Markdown + Copier + Badges cliquables)
-                            Repeater {
-                                model: root.chatHistory
+                                // Messages de la conversation (Voix + Texte, Markdown, Copier, Badges cliquables + durées ms)
+                                Repeater {
+                                    model: root.chatHistory
 
-                                Item {
-                                    id: msgWrap
+                                    Item {
+                                        id: msgWrap
 
-                                    required property var modelData
-                                    readonly property bool isUser: modelData.role === "user"
+                                        required property var modelData
+                                        readonly property bool isUser: modelData.role === "user"
+                                        readonly property bool isVoice: modelData.source === "voice"
 
-                                    width: chatCol.width
-                                    height: msgBubble.implicitHeight + 4
+                                        width: chatCol.width
+                                        height: msgBubble.implicitHeight + 4
 
-                                    Rectangle {
-                                        id: msgBubble
+                                        Rectangle {
+                                            id: msgBubble
 
-                                        anchors.right: msgWrap.isUser ? parent.right : undefined
-                                        anchors.left: msgWrap.isUser ? undefined : parent.left
-                                        width: Math.min(Math.round(parent.width * 0.8), msgCol.implicitWidth + 32)
-                                        implicitHeight: msgCol.implicitHeight + 20
-                                        radius: 16
-                                        color: msgWrap.isUser ? Qt.alpha(root.aiTint, 0.2) : Qt.alpha(root.fg, 0.07)
-                                        border.width: 0.6
-                                        border.color: msgWrap.isUser ? Qt.alpha(root.aiTint, 0.48) : Qt.alpha(root.fg, 0.14)
+                                            anchors.right: msgWrap.isUser ? parent.right : undefined
+                                            anchors.left: msgWrap.isUser ? undefined : parent.left
+                                            width: Math.min(Math.round(parent.width * 0.8), msgCol.implicitWidth + 32)
+                                            implicitHeight: msgCol.implicitHeight + 20
+                                            radius: 16
+                                            color: msgWrap.isUser ? Qt.alpha(root.aiTint, 0.2) : Qt.alpha(root.fg, 0.07)
+                                            border.width: 0.6
+                                            border.color: msgWrap.isUser ? Qt.alpha(root.aiTint, 0.48) : Qt.alpha(root.fg, 0.14)
 
-                                        HoverHandler {
-                                            id: msgHover
-                                        }
-
-                                        Column {
-                                            id: msgCol
-
-                                            anchors.fill: parent
-                                            anchors.margins: 10
-                                            anchors.leftMargin: 14
-                                            anchors.rightMargin: msgWrap.isUser ? 14 : 30
-                                            spacing: 6
-
-                                            StyledText {
-                                                width: Math.min(implicitWidth, Math.round(msgWrap.width * 0.8) - 44)
-                                                wrapMode: Text.Wrap
-                                                textFormat: msgWrap.isUser ? Text.PlainText : Text.MarkdownText
-                                                text: msgWrap.modelData.text
-                                                color: root.fg
-                                                font.pointSize: 8.7
+                                            HoverHandler {
+                                                id: msgHover
                                             }
 
-                                            // Badges d'actions réellement exécutées par Katana AI (cliquables → Cockpit / Projet)
-                                            Flow {
-                                                visible: (msgWrap.modelData.executed?.length ?? 0) > 0
-                                                width: Math.min(Math.round(msgWrap.width * 0.74), 680)
+                                            Column {
+                                                id: msgCol
+
+                                                anchors.fill: parent
+                                                anchors.margins: 10
+                                                anchors.leftMargin: 14
+                                                anchors.rightMargin: msgWrap.isUser ? 14 : 32
                                                 spacing: 6
 
-                                                Repeater {
-                                                    model: msgWrap.modelData.executed ?? []
+                                                // Discret badge micro sur les tours vocaux
+                                                Row {
+                                                    visible: msgWrap.isVoice
+                                                    spacing: 4
 
-                                                    Rectangle {
-                                                        id: exBadge
+                                                    MaterialIcon {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: "mic"
+                                                        color: msgWrap.isUser ? "#38bdf8" : "#c084fc"
+                                                        fontStyle: Tokens.font.icon.size(11).build()
+                                                        fill: 1
+                                                    }
+                                                    StyledText {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: I18n.tr("Voix")
+                                                        color: msgWrap.isUser ? "#38bdf8" : "#c084fc"
+                                                        font.pointSize: 6.6
+                                                        font.weight: Font.Black
+                                                        font.letterSpacing: 0.4
+                                                    }
+                                                }
 
-                                                        required property var modelData
-                                                        readonly property color bCol: modelData.ok ? root.green : root.red
-                                                        readonly property bool clickable: root.badgeClickable(modelData)
+                                                StyledText {
+                                                    width: Math.min(implicitWidth, Math.round(msgWrap.width * 0.8) - 46)
+                                                    wrapMode: Text.Wrap
+                                                    textFormat: msgWrap.isUser ? Text.PlainText : Text.MarkdownText
+                                                    text: msgWrap.modelData.text
+                                                    color: root.fg
+                                                    font.pointSize: 8.7
+                                                }
 
-                                                        width: exTxt.implicitWidth + 16
-                                                        height: 22
-                                                        radius: 11
-                                                        scale: exArea.pressed && clickable ? 0.96 : 1
-                                                        color: Qt.alpha(bCol, exArea.containsMouse && clickable ? 0.28 : 0.16)
-                                                        border.width: clickable ? 0.7 : 0.5
-                                                        border.color: Qt.alpha(bCol, exArea.containsMouse && clickable ? 0.75 : 0.45)
+                                                // Badges d'actions réellement exécutées par Katana AI (cliquables → Cockpit / Projet)
+                                                Flow {
+                                                    visible: (msgWrap.modelData.executed?.length ?? 0) > 0
+                                                    width: Math.min(Math.round(msgWrap.width * 0.74), 680)
+                                                    spacing: 6
 
-                                                        StyledText {
-                                                            id: exTxt
+                                                    Repeater {
+                                                        model: msgWrap.modelData.executed ?? []
 
-                                                            anchors.centerIn: parent
-                                                            text: `${exBadge.modelData.ok ? "✓" : "✕"} ${exBadge.modelData.label}${exBadge.clickable ? " ↗" : ""}`
-                                                            color: exBadge.bCol
-                                                            font.pointSize: 7.3
-                                                            font.weight: Font.Bold
-                                                        }
+                                                        Rectangle {
+                                                            id: exBadge
 
-                                                        MouseArea {
-                                                            id: exArea
+                                                            required property var modelData
+                                                            readonly property color bCol: modelData.ok ? root.green : root.red
+                                                            readonly property bool clickable: root.badgeClickable(modelData)
+                                                            readonly property string durTxt: root.fmtDurationMs(modelData.ms)
 
-                                                            anchors.fill: parent
-                                                            hoverEnabled: true
-                                                            cursorShape: exBadge.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
-                                                            onClicked: {
-                                                                if (exBadge.clickable)
-                                                                    root.openExecutedBadge(exBadge.modelData);
+                                                            width: exTxt.implicitWidth + 16
+                                                            height: 22
+                                                            radius: 11
+                                                            scale: exArea.pressed && clickable ? 0.96 : 1
+                                                            color: Qt.alpha(bCol, exArea.containsMouse && clickable ? 0.28 : 0.16)
+                                                            border.width: clickable ? 0.7 : 0.5
+                                                            border.color: Qt.alpha(bCol, exArea.containsMouse && clickable ? 0.75 : 0.45)
+
+                                                            StyledText {
+                                                                id: exTxt
+
+                                                                anchors.centerIn: parent
+                                                                text: `${exBadge.modelData.ok ? "✓" : "✕"} ${exBadge.modelData.label}${exBadge.durTxt ? ` · ${exBadge.durTxt}` : ""}${exBadge.clickable ? " ↗" : ""}`
+                                                                color: exBadge.bCol
+                                                                font.pointSize: 7.3
+                                                                font.weight: Font.Bold
+                                                            }
+
+                                                            MouseArea {
+                                                                id: exArea
+
+                                                                anchors.fill: parent
+                                                                hoverEnabled: true
+                                                                cursorShape: exBadge.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                                onClicked: {
+                                                                    if (exBadge.clickable)
+                                                                        root.openExecutedBadge(exBadge.modelData);
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
                                             }
+
+                                            // Bouton Copier (toujours discret sur réponse IA) ou Réutiliser (message utilisateur)
+                                            Rectangle {
+                                                visible: !msgWrap.isUser || msgHover.hovered
+                                                opacity: msgHover.hovered || msgCopyArea.containsMouse ? 1.0 : 0.52
+                                                anchors.top: parent.top
+                                                anchors.right: parent.right
+                                                anchors.margins: 6
+                                                width: 22
+                                                height: 22
+                                                radius: 11
+                                                color: Qt.alpha(root.fg, msgCopyArea.containsMouse ? 0.2 : 0.09)
+
+                                                MaterialIcon {
+                                                    anchors.centerIn: parent
+                                                    text: msgWrap.isUser ? "replay" : "content_copy"
+                                                    color: root.fgDim
+                                                    fontStyle: Tokens.font.icon.size(12).build()
+                                                }
+
+                                                MouseArea {
+                                                    id: msgCopyArea
+
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: {
+                                                        if (msgWrap.isUser) {
+                                                            root.dockTarget = "ai";
+                                                            dockInput.text = msgWrap.modelData.text;
+                                                            dockInput.forceActiveFocus();
+                                                        } else {
+                                                            root.copyText(msgWrap.modelData.text, I18n.tr("Réponse copiée ✓"));
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
+                                    }
+                                }
 
-                                        // Bouton Copier (réponse IA) ou Réutiliser (message utilisateur)
-                                        Rectangle {
-                                            visible: msgHover.hovered
-                                            anchors.top: parent.top
-                                            anchors.right: parent.right
-                                            anchors.margins: 6
-                                            width: 22
-                                            height: 22
-                                            radius: 11
-                                            color: Qt.alpha(root.fg, msgCopyArea.containsMouse ? 0.18 : 0.09)
+                                // Flux temps réel Katana AI (plan en direct + étapes + badges live + bouton Stop)
+                                Rectangle {
+                                    visible: root.aiThinking
+                                    width: Math.min(chatCol.width, 680)
+                                    height: liveStreamCol.implicitHeight + 18
+                                    radius: 14
+                                    color: Qt.alpha(root.aiTint, 0.1)
+                                    border.width: 0.6
+                                    border.color: Qt.alpha(root.aiTint, 0.36)
 
-                                            MaterialIcon {
-                                                anchors.centerIn: parent
-                                                text: msgWrap.isUser ? "replay" : "content_copy"
-                                                color: root.fgDim
-                                                fontStyle: Tokens.font.icon.size(12).build()
+                                    Column {
+                                        id: liveStreamCol
+
+                                        anchors.fill: parent
+                                        anchors.margins: 9
+                                        spacing: 7
+
+                                        Item {
+                                            width: parent.width
+                                            height: 24
+
+                                            Row {
+                                                anchors.left: parent.left
+                                                anchors.right: cancelAiBtn.left
+                                                anchors.rightMargin: 8
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                spacing: 8
+
+                                                MiniSpinner {
+                                                    size: 22
+                                                    tint: root.aiTint
+                                                    spinning: root.aiThinking && root.shown && root.viewTab === 2
+                                                    done: false
+                                                    letter: "✦"
+                                                }
+                                                StyledText {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    width: Math.max(80, parent.width - 30)
+                                                    elide: Text.ElideRight
+                                                    text: root.aiStreamStatus || I18n.tr("Katana AI analyse ta flotte et transmet les ordres…")
+                                                    color: root.aiTint
+                                                    font.pointSize: 8.3
+                                                    font.weight: Font.DemiBold
+                                                }
                                             }
 
-                                            MouseArea {
-                                                id: msgCopyArea
+                                            ActionChip {
+                                                id: cancelAiBtn
+
+                                                anchors.right: parent.right
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                label: I18n.tr("Stop")
+                                                icon: "stop"
+                                                tint: root.red
+                                                filled: true
+                                                onClicked: root.cancelCommander()
+                                            }
+                                        }
+
+                                        // Carte de Plan d'exécution en direct (stream `plan`)
+                                        Rectangle {
+                                            visible: root.aiStreamPlan.length > 0
+                                            width: parent.width
+                                            height: aiPlanCol.implicitHeight + 12
+                                            radius: 10
+                                            color: Qt.alpha(root.fg, 0.05)
+                                            border.width: 0.5
+                                            border.color: Qt.alpha(root.aiTint, 0.26)
+
+                                            Column {
+                                                id: aiPlanCol
 
                                                 anchors.fill: parent
-                                                hoverEnabled: true
-                                                cursorShape: Qt.PointingHandCursor
-                                                onClicked: {
-                                                    if (msgWrap.isUser) {
-                                                        root.dockTarget = "ai";
-                                                        dockInput.text = msgWrap.modelData.text;
-                                                        dockInput.forceActiveFocus();
-                                                    } else {
-                                                        root.copyText(msgWrap.modelData.text, I18n.tr("Réponse copiée ✓"));
+                                                anchors.margins: 6
+                                                spacing: 4
+
+                                                StyledText {
+                                                    text: I18n.tr("PLAN D'EXÉCUTION")
+                                                    color: root.aiTint
+                                                    font.pointSize: 6.5
+                                                    font.weight: Font.Black
+                                                    font.letterSpacing: 0.65
+                                                }
+
+                                                Repeater {
+                                                    model: root.aiStreamPlan
+
+                                                    Row {
+                                                        required property var modelData
+                                                        width: aiPlanCol.width
+                                                        spacing: 6
+
+                                                        MaterialIcon {
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            text: modelData.status === "done" ? "check_circle"
+                                                                : modelData.status === "error" ? "error"
+                                                                : modelData.status === "running" ? "pending"
+                                                                : "radio_button_unchecked"
+                                                            color: modelData.status === "done" ? root.green
+                                                                : modelData.status === "error" ? root.red
+                                                                : modelData.status === "running" ? root.orange
+                                                                : root.fgMute
+                                                            fontStyle: Tokens.font.icon.size(13).build()
+                                                            fill: modelData.status === "done" || modelData.status === "error" ? 1 : 0
+                                                        }
+                                                        StyledText {
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            width: Math.max(80, parent.width - 20)
+                                                            elide: Text.ElideRight
+                                                            text: modelData.title ?? ""
+                                                            color: modelData.status === "done" ? root.fgDim : root.fg
+                                                            font.pointSize: 7.5
+                                                            font.weight: modelData.status === "running" ? Font.Bold : Font.Normal
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Flow {
+                                            visible: root.aiStreamBadges.length > 0
+                                            width: parent.width
+                                            spacing: 5
+
+                                            Repeater {
+                                                model: root.aiStreamBadges
+
+                                                Rectangle {
+                                                    id: liveBadge
+
+                                                    required property var modelData
+                                                    readonly property color bCol: modelData.ok ? root.green : root.red
+                                                    readonly property string durTxt: root.fmtDurationMs(modelData.ms)
+
+                                                    width: lbTxt.implicitWidth + 14
+                                                    height: 20
+                                                    radius: 10
+                                                    color: Qt.alpha(bCol, 0.16)
+                                                    border.width: 0.5
+                                                    border.color: Qt.alpha(bCol, 0.45)
+
+                                                    StyledText {
+                                                        id: lbTxt
+
+                                                        anchors.centerIn: parent
+                                                        text: `${liveBadge.modelData.ok ? "✓" : "✕"} ${liveBadge.modelData.label}${liveBadge.durTxt ? ` · ${liveBadge.durTxt}` : ""}`
+                                                        color: liveBadge.bCol
+                                                        font.pointSize: 7.1
+                                                        font.weight: Font.Bold
                                                     }
                                                 }
                                             }
@@ -4274,99 +4979,21 @@ Item {
                                     }
                                 }
                             }
+                        }
 
-                            // Flux temps réel Katana AI (étapes en direct + badges live + bouton Annuler)
-                            Rectangle {
-                                visible: root.aiThinking
-                                width: Math.min(chatCol.width, 640)
-                                height: liveStreamCol.implicitHeight + 18
-                                radius: 14
-                                color: Qt.alpha(root.aiTint, 0.1)
-                                border.width: 0.6
-                                border.color: Qt.alpha(root.aiTint, 0.36)
-
-                                Column {
-                                    id: liveStreamCol
-
-                                    anchors.fill: parent
-                                    anchors.margins: 9
-                                    spacing: 7
-
-                                    Item {
-                                        width: parent.width
-                                        height: 24
-
-                                        Row {
-                                            anchors.left: parent.left
-                                            anchors.right: cancelAiBtn.left
-                                            anchors.rightMargin: 8
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            spacing: 8
-
-                                            MiniSpinner {
-                                                size: 22
-                                                tint: root.aiTint
-                                                spinning: root.aiThinking
-                                                done: false
-                                                letter: "✦"
-                                            }
-                                            StyledText {
-                                                anchors.verticalCenter: parent.verticalCenter
-                                                width: parent.width - 30
-                                                elide: Text.ElideRight
-                                                text: root.aiStreamStatus || I18n.tr("Katana AI analyse ta flotte et transmet les ordres…")
-                                                color: root.aiTint
-                                                font.pointSize: 8.3
-                                                font.weight: Font.DemiBold
-                                            }
-                                        }
-
-                                        ActionChip {
-                                            id: cancelAiBtn
-
-                                            anchors.right: parent.right
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            label: I18n.tr("Annuler")
-                                            icon: "stop"
-                                            tint: root.red
-                                            onClicked: root.cancelCommander()
-                                        }
-                                    }
-
-                                    Flow {
-                                        visible: root.aiStreamBadges.length > 0
-                                        width: parent.width
-                                        spacing: 5
-
-                                        Repeater {
-                                            model: root.aiStreamBadges
-
-                                            Rectangle {
-                                                id: liveBadge
-
-                                                required property var modelData
-                                                readonly property color bCol: modelData.ok ? root.green : root.red
-
-                                                width: lbTxt.implicitWidth + 14
-                                                height: 20
-                                                radius: 10
-                                                color: Qt.alpha(bCol, 0.16)
-                                                border.width: 0.5
-                                                border.color: Qt.alpha(bCol, 0.45)
-
-                                                StyledText {
-                                                    id: lbTxt
-
-                                                    anchors.centerIn: parent
-                                                    text: `${liveBadge.modelData.ok ? "✓" : "✕"} ${liveBadge.modelData.label}`
-                                                    color: liveBadge.bCol
-                                                    font.pointSize: 7.1
-                                                    font.weight: Font.Bold
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        // Bouton flottant retour en bas du fil si l'utilisateur a remonté
+                        ActionChip {
+                            visible: !chatFlick.autoFollow && chatFlick.contentHeight > chatFlick.height + 20
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.margins: 8
+                            label: I18n.tr("Bas")
+                            icon: "arrow_downward"
+                            tint: root.aiTint
+                            filled: true
+                            onClicked: {
+                                chatFlick.autoFollow = true;
+                                chatFlick.contentY = Math.max(0, chatFlick.contentHeight - chatFlick.height);
                             }
                         }
                     }
@@ -4952,6 +5579,911 @@ Item {
                 }
             }
 
+            // ════════════════ SCÈNE VOCALE KATANA LIVE (ORBE IMMERSIF LIQUID GLASS) ════════════════
+            Rectangle {
+                id: voiceLiveScene
+
+                readonly property color phaseTint: Agents.voicePhaseColour(Agents.voicePhase)
+                readonly property bool isSpeaking: Agents.voicePhase === "speaking"
+                readonly property bool isTool: Agents.voicePhase === "tool"
+                readonly property bool isListening: Agents.voicePhase === "listening" || (Agents.voiceMicOn && Agents.voicePhase === "idle")
+                readonly property bool isError: Agents.voicePhase === "error" || Agents.voiceError.length > 0
+                readonly property bool animActive: Motion.enabled && root.shown && visible
+
+                visible: Agents.voiceActive && !root.voiceDocked
+                anchors.fill: parent
+                z: 32
+                radius: 20
+                color: Qt.alpha(Colours.palette.m3surface, Colours.light ? 0.88 : 0.78)
+                border.width: 0.8
+                border.color: Qt.alpha(phaseTint, 0.45)
+                clip: true
+
+                // Halo supérieur aurore réactif à la phase vocale
+                Rectangle {
+                    anchors.top: parent.top
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.round(parent.width * 0.72)
+                    height: 90
+                    radius: 45
+                    opacity: Colours.light ? 0.24 : 0.42
+                    gradient: Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop { position: 0.0; color: "transparent" }
+                        GradientStop { position: 0.35; color: Qt.alpha(voiceLiveScene.phaseTint, 0.24) }
+                        GradientStop { position: 0.65; color: Qt.alpha(voiceLiveScene.isSpeaking ? "#ec4899" : "#38bdf8", 0.16) }
+                        GradientStop { position: 1.0; color: "transparent" }
+                    }
+                }
+
+                Column {
+                    anchors.fill: parent
+                    anchors.margins: 16
+                    spacing: 12
+
+                    // ── En-tête Scène Vocale ──
+                    Item {
+                        width: parent.width
+                        height: 32
+
+                        Row {
+                            anchors.left: parent.left
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 8
+
+                            Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 9
+                                height: 9
+                                radius: 4.5
+                                color: voiceLiveScene.phaseTint
+
+                                SequentialAnimation on opacity {
+                                    running: voiceLiveScene.animActive
+                                    loops: Animation.Infinite
+                                    NumberAnimation { from: 1.0; to: 0.3; duration: 700 }
+                                    NumberAnimation { from: 0.3; to: 1.0; duration: 700 }
+                                }
+                            }
+
+                            StyledText {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: "KATANA LIVE"
+                                color: root.fg
+                                font.pointSize: 9.2
+                                font.weight: Font.Black
+                                font.letterSpacing: 0.9
+                            }
+
+                            Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: vPhaseTxt.implicitWidth + 14
+                                height: 20
+                                radius: 10
+                                color: Qt.alpha(voiceLiveScene.phaseTint, 0.2)
+                                border.width: 0.6
+                                border.color: Qt.alpha(voiceLiveScene.phaseTint, 0.52)
+
+                                StyledText {
+                                    id: vPhaseTxt
+
+                                    anchors.centerIn: parent
+                                    text: Agents.voicePhaseLabel(Agents.voicePhase)
+                                    color: voiceLiveScene.phaseTint
+                                    font.pointSize: 7.2
+                                    font.weight: Font.Bold
+                                }
+                            }
+
+                            Rectangle {
+                                visible: Agents.voiceModel.length > 0
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: Math.min(180, vModTxt.implicitWidth + 12)
+                                height: 19
+                                radius: 9.5
+                                color: Qt.alpha(root.fg, 0.07)
+                                border.width: 0.4
+                                border.color: Qt.alpha(root.fg, 0.14)
+
+                                StyledText {
+                                    id: vModTxt
+
+                                    anchors.centerIn: parent
+                                    width: Math.min(implicitWidth, 168)
+                                    elide: Text.ElideRight
+                                    text: Agents.voiceModel
+                                    color: root.fgDim
+                                    font.family: "monospace"
+                                    font.pointSize: 6.7
+                                }
+                            }
+                        }
+
+                        Row {
+                            anchors.right: parent.right
+                            anchors.verticalCenter: parent.verticalCenter
+                            spacing: 6
+
+                            ActionChip {
+                                label: Agents.voiceScreenContext ? I18n.tr("Écran ON") : I18n.tr("Écran OFF")
+                                icon: Agents.voiceScreenContext ? "visibility" : "visibility_off"
+                                tint: Agents.voiceScreenContext ? "#38bdf8" : root.fg
+                                filled: Agents.voiceScreenContext
+                                onClicked: Agents.setVoiceScreenContext(!Agents.voiceScreenContext)
+                            }
+                            ActionChip {
+                                label: I18n.tr("Vue dockée")
+                                icon: "picture_in_picture_alt"
+                                tint: root.aiTint
+                                onClicked: root.voiceDocked = true
+                            }
+                            ActionChip {
+                                label: I18n.tr("Nouvelle session")
+                                icon: "refresh"
+                                tint: root.fg
+                                onClicked: {
+                                    Agents.resetVoice();
+                                    root.flashToast(I18n.tr("Session vocale réinitialisée"));
+                                }
+                            }
+                            ActionChip {
+                                label: I18n.tr("Fermer")
+                                icon: "close"
+                                tint: root.red
+                                onClicked: {
+                                    Agents.closeVoice();
+                                    root.flashToast(I18n.tr("Katana Live fermé"));
+                                }
+                            }
+                        }
+                    }
+
+                    // ── Corps principal : Colonne Orbe & Réglages (gauche) + Sous-titres, Outils & Plan (droite) ──
+                    Row {
+                        width: parent.width
+                        height: parent.height - 96
+                        spacing: 16
+
+                        // Colonne gauche : Orbe réactif multi-couches + Voix + Mode Mains libres / PTT
+                        Rectangle {
+                            width: 276
+                            height: parent.height
+                            radius: 18
+                            color: Qt.alpha(root.fg, 0.04)
+                            border.width: 0.5
+                            border.color: Qt.alpha(voiceLiveScene.phaseTint, 0.28)
+
+                            Column {
+                                anchors.fill: parent
+                                anchors.margins: 14
+                                spacing: 10
+
+                                // Orbe Katana multi-couches (0 CPU quand fermé/caché)
+                                Item {
+                                    id: katanaOrb
+
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    width: 148
+                                    height: 148
+
+                                    property real inputPulse: 1 + Agents.voiceInputLevel * 0.44
+                                    property real outputPulse: 1 + Agents.voiceOutputLevel * 0.52
+                                    property real spinAngle: 0
+                                    readonly property real activePulse: voiceLiveScene.isSpeaking ? outputPulse : inputPulse
+
+                                    Behavior on inputPulse {
+                                        enabled: Motion.enabled
+                                        NumberAnimation { duration: 100 }
+                                    }
+                                    Behavior on outputPulse {
+                                        enabled: Motion.enabled
+                                        NumberAnimation { duration: 95 }
+                                    }
+
+                                    NumberAnimation on spinAngle {
+                                        from: 0
+                                        to: 360
+                                        duration: voiceLiveScene.isSpeaking ? 2600 : (voiceLiveScene.isTool ? 1800 : 5600)
+                                        loops: Animation.Infinite
+                                        running: voiceLiveScene.animActive
+                                    }
+
+                                    // Halo acoustique externe réactif
+                                    Rectangle {
+                                        anchors.centerIn: parent
+                                        width: Math.min(144, 96 * katanaOrb.activePulse)
+                                        height: width
+                                        radius: width / 2
+                                        color: "transparent"
+                                        border.width: voiceLiveScene.isError ? 2 : 1.5
+                                        border.color: Qt.alpha(voiceLiveScene.phaseTint, 0.36)
+                                    }
+
+                                    // 3 nappes plasma liquides (cyan écoute · aurore parole · ambre outil · rouge erreur)
+                                    Repeater {
+                                        model: [
+                                            { dx: -11, dy: -7, k: 1.0, idx: 0 },
+                                            { dx: 11, dy: -5, k: 0.85, idx: 1 },
+                                            { dx: 0, dy: 11, k: 1.15, idx: 2 }
+                                        ]
+
+                                        Rectangle {
+                                            id: vBlob
+
+                                            required property var modelData
+                                            readonly property real rad: katanaOrb.spinAngle * Math.PI / 180
+                                            readonly property color blobColor: {
+                                                if (voiceLiveScene.isError)
+                                                    return modelData.idx === 0 ? "#ff453a" : "#ff6961";
+                                                if (voiceLiveScene.isTool)
+                                                    return modelData.idx === 0 ? "#ff9f0a" : (modelData.idx === 1 ? "#fbbf24" : "#a78bfa");
+                                                if (voiceLiveScene.isSpeaking)
+                                                    return modelData.idx === 0 ? "#c084fc" : (modelData.idx === 1 ? "#ec4899" : "#34d399");
+                                                if (voiceLiveScene.isListening)
+                                                    return modelData.idx === 0 ? "#38bdf8" : (modelData.idx === 1 ? "#0ea5e9" : "#818cf8");
+                                                return modelData.idx === 0 ? "#a78bfa" : (modelData.idx === 1 ? "#60a5fa" : "#38bdf8");
+                                            }
+                                            readonly property real breathe: voiceLiveScene.isError ? 0.02 : (voiceLiveScene.isSpeaking || voiceLiveScene.isTool ? 0.14 : 0.08)
+
+                                            width: 68 * Math.min(1.36, katanaOrb.activePulse) * (1 + Math.sin(rad * modelData.k * 2) * breathe)
+                                            height: width
+                                            radius: width / 2
+                                            x: katanaOrb.width / 2 - width / 2 + modelData.dx * Math.cos(rad + modelData.idx * 2.1) * Math.min(1.25, katanaOrb.activePulse)
+                                            y: katanaOrb.height / 2 - height / 2 + modelData.dy * Math.sin(rad + modelData.idx * 2.1) * Math.min(1.25, katanaOrb.activePulse)
+                                            color: blobColor
+                                            opacity: voiceLiveScene.isError ? 0.34 : 0.62
+                                        }
+                                    }
+
+                                    // Anneau cinétique ambre pendant les outils temps réel / connexion
+                                    Shape {
+                                        anchors.centerIn: parent
+                                        width: 112
+                                        height: 112
+                                        visible: voiceLiveScene.isTool || Agents.voicePhase === "connecting" || Agents.voicePhase === "thinking"
+                                        rotation: katanaOrb.spinAngle * 1.5
+                                        preferredRendererType: Shape.CurveRenderer
+
+                                        ShapePath {
+                                            strokeWidth: 2.6
+                                            strokeColor: voiceLiveScene.isTool ? "#ff9f0a" : "#818cf8"
+                                            fillColor: "transparent"
+                                            capStyle: ShapePath.RoundCap
+
+                                            PathAngleArc {
+                                                centerX: 56
+                                                centerY: 56
+                                                radiusX: 52
+                                                radiusY: 52
+                                                startAngle: -90
+                                                sweepAngle: 110
+                                            }
+                                        }
+                                    }
+
+                                    // Cœur vitré central cliquable (Barge-in si Katana parle, Micro sinon)
+                                    Rectangle {
+                                        anchors.centerIn: parent
+                                        width: 58 * Math.min(1.18, 0.96 + (katanaOrb.activePulse - 1) * 0.45)
+                                        height: width
+                                        radius: width / 2
+                                        color: Qt.alpha(Colours.palette.m3surface, Colours.light ? 0.78 : 0.62)
+                                        border.width: 1.0
+                                        border.color: Qt.alpha("#ffffff", Colours.light ? 0.72 : 0.45)
+
+                                        MaterialIcon {
+                                            anchors.centerIn: parent
+                                            text: voiceLiveScene.isError ? "error_outline"
+                                                : voiceLiveScene.isTool ? "build"
+                                                : voiceLiveScene.isSpeaking ? "graphic_eq"
+                                                : Agents.voiceMicOn ? "mic" : "mic_off"
+                                            color: voiceLiveScene.phaseTint
+                                            fontStyle: Tokens.font.icon.size(24).build()
+                                            fill: 1
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onPressed: {
+                                            if (Agents.voiceMode === "ptt" && !voiceLiveScene.isSpeaking)
+                                                Agents.setVoiceMic(true);
+                                        }
+                                        onReleased: {
+                                            if (Agents.voiceMode === "ptt")
+                                                Agents.setVoiceMic(false);
+                                        }
+                                        onCanceled: {
+                                            if (Agents.voiceMode === "ptt")
+                                                Agents.setVoiceMic(false);
+                                        }
+                                        onClicked: {
+                                            if (voiceLiveScene.isSpeaking) {
+                                                Agents.interruptVoice();
+                                                root.flashToast(I18n.tr("Parole Katana interrompue"));
+                                            } else if (Agents.voiceMode !== "ptt") {
+                                                Agents.toggleVoiceMic();
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Sélecteur Mode : Mains libres vs Appuyer pour parler (PTT)
+                                Row {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    spacing: 5
+
+                                    Repeater {
+                                        model: [
+                                            { id: "handsfree", icon: "hearing", label: I18n.tr("Mains libres") },
+                                            { id: "ptt", icon: "touch_app", label: I18n.tr("Appuyer (PTT)") }
+                                        ]
+
+                                        Rectangle {
+                                            id: vModeBtn
+
+                                            required property var modelData
+                                            readonly property bool sel: Agents.voiceMode === modelData.id
+
+                                            width: vModeRow.implicitWidth + 14
+                                            height: 24
+                                            radius: 12
+                                            color: sel ? Qt.alpha(voiceLiveScene.phaseTint, 0.24) : Qt.alpha(root.fg, vModeArea.containsMouse ? 0.1 : 0.05)
+                                            border.width: sel ? 0.8 : 0.4
+                                            border.color: sel ? Qt.alpha(voiceLiveScene.phaseTint, 0.65) : Qt.alpha(root.fg, 0.14)
+
+                                            Row {
+                                                id: vModeRow
+
+                                                anchors.centerIn: parent
+                                                spacing: 4
+
+                                                MaterialIcon {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: vModeBtn.modelData.icon
+                                                    color: vModeBtn.sel ? voiceLiveScene.phaseTint : root.fgDim
+                                                    fontStyle: Tokens.font.icon.size(12).build()
+                                                }
+                                                StyledText {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: vModeBtn.modelData.label
+                                                    color: vModeBtn.sel ? root.fg : root.fgDim
+                                                    font.pointSize: 7.0
+                                                    font.weight: vModeBtn.sel ? Font.Bold : Font.DemiBold
+                                                }
+                                            }
+
+                                            MouseArea {
+                                                id: vModeArea
+
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: Agents.setVoiceMode(vModeBtn.modelData.id)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Sélecteur de Voix Katana (6 voix Gemini Live)
+                                StyledText {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: I18n.tr("VOIX KATANA")
+                                    color: root.fgMute
+                                    font.pointSize: 6.4
+                                    font.weight: Font.Black
+                                    font.letterSpacing: 0.7
+                                }
+
+                                Flow {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    width: parent.width
+                                    spacing: 5
+
+                                    Repeater {
+                                        model: Agents.voiceChoices
+
+                                        Rectangle {
+                                            id: vNamePill
+
+                                            required property string modelData
+                                            readonly property bool sel: Agents.voiceName === modelData
+
+                                            width: Math.floor((parent.width - 10) / 3)
+                                            height: 22
+                                            radius: 11
+                                            color: sel ? Qt.alpha(root.aiTint, 0.26) : Qt.alpha(root.fg, vNameArea.containsMouse ? 0.11 : 0.05)
+                                            border.width: sel ? 0.7 : 0.4
+                                            border.color: sel ? Qt.alpha(root.aiTint, 0.68) : Qt.alpha(root.fg, 0.12)
+
+                                            StyledText {
+                                                anchors.centerIn: parent
+                                                text: vNamePill.modelData
+                                                color: vNamePill.sel ? root.fg : root.fgDim
+                                                font.pointSize: 7.0
+                                                font.weight: vNamePill.sel ? Font.Bold : Font.Medium
+                                            }
+
+                                            MouseArea {
+                                                id: vNameArea
+
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: Agents.setVoiceName(vNamePill.modelData)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Colonne droite : Erreur éventuelle + Plan en direct + Outils temps réel + Sous-titres streaming
+                        Rectangle {
+                            width: Math.max(240, parent.width - 292)
+                            height: parent.height
+                            radius: 18
+                            color: Qt.alpha(root.fg, 0.04)
+                            border.width: 0.5
+                            border.color: Qt.alpha(root.fg, 0.12)
+
+                            Flickable {
+                                id: voiceFeedFlick
+
+                                anchors.fill: parent
+                                anchors.margins: 14
+                                contentWidth: width
+                                contentHeight: Math.max(height, voiceFeedCol.implicitHeight)
+                                clip: true
+                                boundsBehavior: Flickable.StopAtBounds
+
+                                onContentHeightChanged: {
+                                    if (contentHeight > height)
+                                        contentY = contentHeight - height;
+                                }
+
+                                Column {
+                                    id: voiceFeedCol
+
+                                    width: voiceFeedFlick.width
+                                    spacing: 10
+
+                                    // Alerte erreur vocale éventuelle
+                                    Rectangle {
+                                        visible: Agents.voiceError.length > 0
+                                        width: parent.width
+                                        height: vErrRow.implicitHeight + 14
+                                        radius: 12
+                                        color: Qt.alpha(root.red, 0.15)
+                                        border.width: 0.6
+                                        border.color: Qt.alpha(root.red, 0.5)
+
+                                        Row {
+                                            id: vErrRow
+
+                                            anchors.left: parent.left
+                                            anchors.right: parent.right
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            anchors.leftMargin: 10
+                                            anchors.rightMargin: 10
+                                            spacing: 8
+
+                                            MaterialIcon {
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: "error_outline"
+                                                color: root.red
+                                                fontStyle: Tokens.font.icon.size(16).build()
+                                            }
+                                            StyledText {
+                                                width: Math.max(80, parent.width - 28)
+                                                wrapMode: Text.Wrap
+                                                text: Agents.voiceError
+                                                color: root.red
+                                                font.pointSize: 7.9
+                                                font.weight: Font.DemiBold
+                                            }
+                                        }
+                                    }
+
+                                    // Carte d'étapes Plan temps réel (si présente)
+                                    Rectangle {
+                                        visible: Agents.voicePlanSteps.length > 0
+                                        width: parent.width
+                                        height: vPlanCol.implicitHeight + 14
+                                        radius: 12
+                                        color: Qt.alpha(root.aiTint, 0.08)
+                                        border.width: 0.5
+                                        border.color: Qt.alpha(root.aiTint, 0.3)
+
+                                        Column {
+                                            id: vPlanCol
+
+                                            anchors.fill: parent
+                                            anchors.margins: 7
+                                            spacing: 4
+
+                                            StyledText {
+                                                text: I18n.tr("PLAN EN COURS")
+                                                color: root.aiTint
+                                                font.pointSize: 6.5
+                                                font.weight: Font.Black
+                                                font.letterSpacing: 0.65
+                                            }
+
+                                            Repeater {
+                                                model: Agents.voicePlanSteps
+
+                                                Row {
+                                                    required property var modelData
+                                                    width: vPlanCol.width
+                                                    spacing: 6
+
+                                                    MaterialIcon {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: modelData.status === "done" ? "check_circle"
+                                                            : modelData.status === "error" ? "error"
+                                                            : modelData.status === "running" ? "pending"
+                                                            : "radio_button_unchecked"
+                                                        color: modelData.status === "done" ? root.green
+                                                            : modelData.status === "error" ? root.red
+                                                            : modelData.status === "running" ? root.orange
+                                                            : root.fgMute
+                                                        fontStyle: Tokens.font.icon.size(13).build()
+                                                        fill: modelData.status === "done" || modelData.status === "error" ? 1 : 0
+                                                    }
+                                                    StyledText {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        width: Math.max(80, parent.width - 20)
+                                                        elide: Text.ElideRight
+                                                        text: modelData.title ?? ""
+                                                        color: modelData.status === "done" ? root.fgDim : root.fg
+                                                        font.pointSize: 7.6
+                                                        font.weight: modelData.status === "running" ? Font.Bold : Font.Normal
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Pilules d'outils temps réel (spinner → ✓/✗ + durée ms + résumé)
+                                    Flow {
+                                        visible: Agents.voiceActiveTools.length > 0
+                                        width: parent.width
+                                        spacing: 6
+
+                                        Repeater {
+                                            model: Agents.voiceActiveTools
+
+                                            Rectangle {
+                                                id: vToolPill
+
+                                                required property var modelData
+                                                readonly property bool running: modelData.status === "running"
+                                                readonly property bool ok: modelData.status === "done"
+                                                readonly property color tCol: running ? root.orange : (ok ? root.green : root.red)
+                                                readonly property string durTxt: root.fmtDurationMs(modelData.ms)
+                                                readonly property bool clickable: root.badgeClickable(modelData.badge)
+
+                                                width: Math.min(parent.width, vToolRow.implicitWidth + 16)
+                                                height: 26
+                                                radius: 13
+                                                color: Qt.alpha(tCol, vToolArea.containsMouse && clickable ? 0.26 : 0.14)
+                                                border.width: 0.6
+                                                border.color: Qt.alpha(tCol, 0.5)
+
+                                                Row {
+                                                    id: vToolRow
+
+                                                    anchors.centerIn: parent
+                                                    spacing: 5
+
+                                                    MiniSpinner {
+                                                        visible: vToolPill.running
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        size: 14
+                                                        tint: root.orange
+                                                        spinning: vToolPill.running && voiceLiveScene.animActive
+                                                        done: false
+                                                        letter: ""
+                                                    }
+                                                    StyledText {
+                                                        visible: !vToolPill.running
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: vToolPill.ok ? "✓" : "✕"
+                                                        color: vToolPill.tCol
+                                                        font.pointSize: 7.4
+                                                        font.weight: Font.Black
+                                                    }
+                                                    StyledText {
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        width: Math.min(implicitWidth, voiceFeedCol.width - 130)
+                                                        elide: Text.ElideRight
+                                                        text: vToolPill.modelData.summary
+                                                            ? `${vToolPill.modelData.label} — ${vToolPill.modelData.summary}`
+                                                            : vToolPill.modelData.label
+                                                        color: root.fg
+                                                        font.pointSize: 7.3
+                                                        font.weight: Font.Bold
+                                                    }
+                                                    StyledText {
+                                                        visible: vToolPill.durTxt.length > 0
+                                                        anchors.verticalCenter: parent.verticalCenter
+                                                        text: vToolPill.durTxt
+                                                        color: vToolPill.tCol
+                                                        font.family: "monospace"
+                                                        font.pointSize: 6.7
+                                                        font.weight: Font.Bold
+                                                    }
+                                                }
+
+                                                MouseArea {
+                                                    id: vToolArea
+
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: vToolPill.clickable ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                                    onClicked: {
+                                                        if (vToolPill.clickable) {
+                                                            root.voiceDocked = true;
+                                                            root.openExecutedBadge(vToolPill.modelData.badge);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Sous-titre utilisateur en streaming
+                                    Rectangle {
+                                        visible: Agents.voicePartialUser.length > 0
+                                        anchors.right: parent.right
+                                        width: Math.min(Math.round(parent.width * 0.85), vUserTxt.implicitWidth + 28)
+                                        height: vUserTxt.implicitHeight + 18
+                                        radius: 15
+                                        color: Qt.alpha("#38bdf8", 0.16)
+                                        border.width: 0.6
+                                        border.color: Qt.alpha("#38bdf8", 0.45)
+
+                                        StyledText {
+                                            id: vUserTxt
+
+                                            anchors.centerIn: parent
+                                            width: Math.min(implicitWidth, Math.round(voiceFeedCol.width * 0.85) - 28)
+                                            wrapMode: Text.Wrap
+                                            text: Agents.voicePartialUser
+                                            color: root.fg
+                                            font.pointSize: 8.8
+                                            font.weight: Font.Medium
+                                        }
+                                    }
+
+                                    // Sous-titre réponse Katana en streaming mot-à-mot
+                                    Rectangle {
+                                        visible: Agents.voicePartialAssistant.length > 0
+                                        width: parent.width
+                                        height: vAiCol.implicitHeight + 22
+                                        radius: 16
+                                        color: Qt.alpha(root.aiTint, 0.11)
+                                        border.width: 0.6
+                                        border.color: Qt.alpha(root.aiTint, 0.36)
+
+                                        Column {
+                                            id: vAiCol
+
+                                            anchors.fill: parent
+                                            anchors.margins: 11
+                                            spacing: 5
+
+                                            Row {
+                                                spacing: 5
+
+                                                MaterialIcon {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: "auto_awesome"
+                                                    color: root.aiTint
+                                                    fontStyle: Tokens.font.icon.size(13).build()
+                                                    fill: 1
+                                                }
+                                                StyledText {
+                                                    anchors.verticalCenter: parent.verticalCenter
+                                                    text: "Katana AI"
+                                                    color: root.aiTint
+                                                    font.pointSize: 7.4
+                                                    font.weight: Font.Black
+                                                }
+                                            }
+
+                                            StyledText {
+                                                width: parent.width
+                                                wrapMode: Text.Wrap
+                                                textFormat: Text.MarkdownText
+                                                text: Agents.voicePartialAssistant
+                                                color: root.fg
+                                                font.pointSize: 9.4
+                                            }
+                                        }
+                                    }
+
+                                    // Invitation douce quand aucun sous-titre encore reçu
+                                    Column {
+                                        visible: Agents.voicePartialUser.length === 0 && Agents.voicePartialAssistant.length === 0 && Agents.voiceActiveTools.length === 0
+                                        width: parent.width
+                                        topPadding: 34
+                                        spacing: 8
+
+                                        StyledText {
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            text: Agents.voicePhase === "connecting"
+                                                ? I18n.tr("Connexion à Katana Live…")
+                                                : (Agents.voiceMode === "ptt"
+                                                    ? I18n.tr("Maintiens le bouton Micro pour parler à Katana")
+                                                    : I18n.tr("Katana t'écoute — parle ou écris un ordre dans la barre du bas"))
+                                            color: root.fg
+                                            font.pointSize: 10.2
+                                            font.weight: Font.Bold
+                                        }
+                                        StyledText {
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            text: I18n.tr("Tous tes agents, ton écran, Git et ton PC sont pilotables en direct à la voix · Échap coupe la parole")
+                                            color: root.fgDim
+                                            font.pointSize: 7.9
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ── Barre de contrôles vocaux en bas de la scène ──
+                    Item {
+                        width: parent.width
+                        height: 38
+
+                        Row {
+                            anchors.centerIn: parent
+                            spacing: 10
+
+                            // Bouton Micro Principal (toggle en Mains libres, maintien en PTT)
+                            Rectangle {
+                                id: mainMicBtn
+
+                                width: mainMicRow.implicitWidth + 28
+                                height: 36
+                                radius: 18
+                                scale: mainMicArea.pressed ? 0.96 : 1
+                                color: Agents.voiceMicOn
+                                    ? Qt.alpha("#38bdf8", mainMicArea.containsMouse ? 0.36 : 0.26)
+                                    : Qt.alpha(root.fg, mainMicArea.containsMouse ? 0.16 : 0.09)
+                                border.width: 0.9
+                                border.color: Agents.voiceMicOn ? Qt.alpha("#38bdf8", 0.8) : Qt.alpha(root.fg, 0.24)
+
+                                Behavior on scale {
+                                    enabled: Motion.enabled
+                                    NumberAnimation { duration: 100 }
+                                }
+
+                                Row {
+                                    id: mainMicRow
+
+                                    anchors.centerIn: parent
+                                    spacing: 6
+
+                                    MaterialIcon {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: Agents.voiceMicOn ? "mic" : "mic_off"
+                                        color: Agents.voiceMicOn ? "#38bdf8" : root.fg
+                                        fontStyle: Tokens.font.icon.size(16).build()
+                                        fill: 1
+                                    }
+                                    StyledText {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: Agents.voiceMode === "ptt"
+                                            ? (Agents.voiceMicOn ? I18n.tr("Parle maintenant…") : I18n.tr("Maintenir pour parler"))
+                                            : (Agents.voiceMicOn ? I18n.tr("Micro actif") : I18n.tr("Activer le micro"))
+                                        color: root.fg
+                                        font.pointSize: 8.2
+                                        font.weight: Font.Bold
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: mainMicArea
+
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onPressed: {
+                                        if (Agents.voiceMode === "ptt")
+                                            Agents.setVoiceMic(true);
+                                    }
+                                    onReleased: {
+                                        if (Agents.voiceMode === "ptt")
+                                            Agents.setVoiceMic(false);
+                                    }
+                                    onCanceled: {
+                                        if (Agents.voiceMode === "ptt")
+                                            Agents.setVoiceMic(false);
+                                    }
+                                    onClicked: {
+                                        if (Agents.voiceMode !== "ptt")
+                                            Agents.toggleVoiceMic();
+                                    }
+                                }
+                            }
+
+                            // Bouton Interrompre / Barge-in instantané
+                            Rectangle {
+                                id: bargeBtn
+
+                                readonly property bool hot: voiceLiveScene.isSpeaking || voiceLiveScene.isTool || Agents.voicePhase === "thinking"
+
+                                width: bargeRow.implicitWidth + 22
+                                height: 36
+                                radius: 18
+                                scale: bargeArea.pressed ? 0.95 : 1
+                                color: hot
+                                    ? Qt.alpha(root.orange, bargeArea.containsMouse ? 0.34 : 0.22)
+                                    : Qt.alpha(root.fg, bargeArea.containsMouse ? 0.14 : 0.06)
+                                border.width: hot ? 0.9 : 0.5
+                                border.color: hot ? Qt.alpha(root.orange, 0.72) : Qt.alpha(root.fg, 0.16)
+
+                                Behavior on scale {
+                                    enabled: Motion.enabled
+                                    NumberAnimation { duration: 100 }
+                                }
+
+                                Row {
+                                    id: bargeRow
+
+                                    anchors.centerIn: parent
+                                    spacing: 5
+
+                                    MaterialIcon {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "front_hand"
+                                        color: bargeBtn.hot ? root.orange : root.fgDim
+                                        fontStyle: Tokens.font.icon.size(15).build()
+                                        fill: bargeBtn.hot ? 1 : 0
+                                    }
+                                    StyledText {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: I18n.tr("Interrompre (Échap)")
+                                        color: bargeBtn.hot ? root.fg : root.fgDim
+                                        font.pointSize: 7.9
+                                        font.weight: Font.Bold
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: bargeArea
+
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        Agents.interruptVoice();
+                                        root.flashToast(I18n.tr("Parole Katana interrompue"));
+                                    }
+                                }
+                            }
+
+                            // Basculer vers le fil complet Voix + Texte (docke l'orbe en haut)
+                            ActionChip {
+                                anchors.verticalCenter: parent.verticalCenter
+                                label: I18n.tr("Fil unifié")
+                                icon: "forum"
+                                tint: root.aiTint
+                                onClicked: {
+                                    root.voiceDocked = true;
+                                    root.viewTab = 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Toast de confirmation
             Rectangle {
                 visible: root.toastMsg.length > 0
@@ -5225,7 +6757,7 @@ Item {
                 // Champ texte principal (focus garanti + historique ↑/↓)
                 Item {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: Math.max(160, commandDock.width - dockEnginesRow.width - projChip.width - goBtn.width - 42)
+                    width: Math.max(120, commandDock.width - dockEnginesRow.width - projChip.width - dockVoiceBtn.width - goBtn.width - 50)
                     height: 36
 
                     MouseArea {
@@ -5244,14 +6776,7 @@ Item {
                         clip: true
                         selectByMouse: true
                         activeFocusOnPress: true
-                        Keys.onEscapePressed: {
-                            if (root.projectPickerOpen)
-                                root.closeProjectPicker();
-                            else if (root.modelPickerOpen)
-                                root.closeModelPicker();
-                            else
-                                root.close();
-                        }
+                        Keys.onEscapePressed: root.closeTopOverlayOrStudio()
                         Keys.onUpPressed: {
                             if (root.dockHistory.length === 0)
                                 return;
@@ -5283,7 +6808,9 @@ Item {
                             width: parent.width
                             elide: Text.ElideRight
                             text: root.dockTarget === "ai"
-                                ? I18n.tr("Parle à Katana AI : « Dis à AGY CLI de… », « Lance Codex sur… »")
+                                ? (Agents.voiceActive && !root.voiceDocked
+                                    ? I18n.tr("Écrire dans la session Katana Live (Voix + Texte unifiés)…")
+                                    : I18n.tr("Parle à Katana AI : « Dis à AGY CLI de… », « Lance Codex sur… »"))
                                 : root.dockTarget === "all"
                                     ? I18n.tr("Diffuser un ordre à tous les %1 agent(s) CLI actifs…").arg(root.liveCliCount)
                                     : root.dockExistingAgent
@@ -5295,20 +6822,73 @@ Item {
                     }
                 }
 
-                // Bouton Envoyer / Lancer / Diffuser
+                // Bouton rapide Katana Live dans le Dock
+                Rectangle {
+                    id: dockVoiceBtn
+
+                    readonly property color vTint: Agents.voiceActive ? Agents.voicePhaseColour(Agents.voicePhase) : root.aiTint
+
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 34
+                    height: 34
+                    radius: 17
+                    scale: dockVoiceArea.pressed ? 0.94 : 1
+                    color: Agents.voiceActive
+                        ? Qt.alpha(vTint, dockVoiceArea.containsMouse ? 0.36 : 0.24)
+                        : Qt.alpha(root.aiTint, dockVoiceArea.containsMouse ? 0.24 : 0.12)
+                    border.width: Agents.voiceActive ? 1.0 : 0.6
+                    border.color: Qt.alpha(vTint, Agents.voiceActive ? 0.8 : 0.44)
+
+                    Behavior on scale {
+                        enabled: Motion.enabled
+                        NumberAnimation { duration: 100 }
+                    }
+
+                    MaterialIcon {
+                        anchors.centerIn: parent
+                        text: Agents.voiceActive ? (Agents.voiceMicOn ? "graphic_eq" : "mic_off") : "graphic_eq"
+                        color: dockVoiceBtn.vTint
+                        fontStyle: Tokens.font.icon.size(16).build()
+                        fill: 1
+                    }
+
+                    MouseArea {
+                        id: dockVoiceArea
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (!Agents.voiceActive)
+                                root.openKatanaVoice();
+                            else if (root.voiceDocked)
+                                root.voiceDocked = false;
+                            else
+                                Agents.toggleVoiceMic();
+                        }
+                    }
+                }
+
+                // Bouton Envoyer / Lancer / Diffuser / Stop
                 Rectangle {
                     id: goBtn
+
+                    readonly property bool isStop: root.aiThinking && root.dockTarget === "ai"
+                    readonly property color btnTint: isStop ? root.red : root.dockTint
 
                     anchors.verticalCenter: parent.verticalCenter
                     width: goRow.implicitWidth + 20
                     height: 34
                     radius: 17
                     scale: goArea.pressed ? 0.94 : 1
-                    color: Qt.alpha(root.dockTint, goArea.containsMouse ? 0.34 : 0.22)
+                    color: Qt.alpha(btnTint, goArea.containsMouse ? 0.34 : 0.22)
                     border.width: 0.8
-                    border.color: Qt.alpha(root.dockTint, 0.65)
+                    border.color: Qt.alpha(btnTint, 0.65)
 
-                    Behavior on scale { NumberAnimation { duration: 100 } }
+                    Behavior on scale {
+                        enabled: Motion.enabled
+                        NumberAnimation { duration: 100 }
+                    }
 
                     Row {
                         id: goRow
@@ -5318,22 +6898,24 @@ Item {
 
                         MaterialIcon {
                             anchors.verticalCenter: parent.verticalCenter
-                            text: root.dockTarget === "ai" ? "auto_awesome" : (root.dockTarget === "all" ? "campaign" : (root.dockExistingAgent ? "send" : "play_arrow"))
-                            color: root.dockTint
+                            text: goBtn.isStop ? "stop" : (root.dockTarget === "ai" ? "auto_awesome" : (root.dockTarget === "all" ? "campaign" : (root.dockExistingAgent ? "send" : "play_arrow")))
+                            color: goBtn.btnTint
                             fontStyle: Tokens.font.icon.size(15).build()
                             fill: 1
                         }
                         StyledText {
                             anchors.verticalCenter: parent.verticalCenter
-                            text: root.aiThinking || root.broadcasting
-                                ? I18n.tr("…")
-                                : root.dockTarget === "ai"
-                                    ? I18n.tr("Ordonner")
-                                    : root.dockTarget === "all"
-                                        ? I18n.tr("Diffuser")
-                                        : root.dockExistingAgent
-                                            ? I18n.tr("Envoyer")
-                                            : I18n.tr("Lancer")
+                            text: goBtn.isStop
+                                ? I18n.tr("Stop")
+                                : root.broadcasting
+                                    ? I18n.tr("…")
+                                    : root.dockTarget === "ai"
+                                        ? I18n.tr("Ordonner")
+                                        : root.dockTarget === "all"
+                                            ? I18n.tr("Diffuser")
+                                            : root.dockExistingAgent
+                                                ? I18n.tr("Envoyer")
+                                                : I18n.tr("Lancer")
                             color: root.fg
                             font.pointSize: 8.1
                             font.weight: Font.Bold
@@ -5347,6 +6929,10 @@ Item {
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
                         onClicked: {
+                            if (goBtn.isStop) {
+                                root.cancelCommander();
+                                return;
+                            }
                             root.submitDock(dockInput.text);
                             dockInput.text = "";
                             dockInput.forceActiveFocus();
@@ -6038,6 +7624,9 @@ Item {
                         Repeater {
                             model: [
                                 { k: "Ctrl + 1..4", d: I18n.tr("Changer d'onglet (Canvas / Cockpit / Katana / Escouade)") },
+                                { k: "Alt + V", d: I18n.tr("Activer / Fermer Katana Live (voix temps réel)") },
+                                { k: "Alt + M / X", d: I18n.tr("Micro vocal On/Off · Interrompre Katana") },
+                                { k: "Alt + L", d: I18n.tr("Basculer Vue Orbe / Vue Dockée en vocal") },
                                 { k: "Ctrl + P", d: I18n.tr("Palette rapide de recherche de projet") },
                                 { k: "Alt + 1..7", d: I18n.tr("Choisir Katana AI ou un moteur dans le Dock") },
                                 { k: "Alt + ↑ / ↓", d: I18n.tr("Naviguer d'un agent à l'autre dans le Cockpit") },
@@ -6045,8 +7634,7 @@ Item {
                                 { k: "Ctrl + Espace", d: I18n.tr("Dictée vocale dans le champ actif") },
                                 { k: "↑ / ↓ (Dock)", d: I18n.tr("Historique des commandes envoyées") },
                                 { k: "Ctrl + Entrée", d: I18n.tr("Déployer l'escouade immédiatement") },
-                                { k: "Molette / Glisser", d: I18n.tr("Zoomer et déplacer le Canvas Spatial") },
-                                { k: "F1 / Échap", d: I18n.tr("Afficher l'aide / Fermer le panneau") }
+                                { k: "F1 / Échap", d: I18n.tr("Aide · Couper la parole Katana · Fermer") }
                             ]
 
                             Row {
@@ -6136,7 +7724,7 @@ Item {
             }
 
             RotationAnimation on rotation {
-                running: ms.animOn
+                running: ms.animOn && Motion.enabled && root.visible
                 loops: Animation.Infinite
                 from: 0
                 to: 360

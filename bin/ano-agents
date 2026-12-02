@@ -18,20 +18,27 @@ Agents pris en charge :
   - Gemini CLI / Aider       : /proc + heuristique d'activité
 """
 
+import contextlib
+import fcntl
+import fnmatch
 import json
 import os
 import re
+import selectors
 import shlex
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -42,9 +49,74 @@ ANO_DIR = HOME / "OUTILS/ANO-GPT"
 WAIT = 110  # secondes d'attente d'une réponse de l'île (timeout du hook : 120)
 TAIL = 96 * 1024
 RECENT_WINDOW = 1800  # 30 min pour les sessions DB récemment terminées
+_STREAM_LOCK = threading.Lock()
 
 
 # ───────────────────────── utilitaires ─────────────────────────
+
+@contextlib.contextmanager
+def _file_lock(path, exclusive=True):
+    """Verrou fcntl coopératif sur un fichier `.lock` adjacent (partagé entre mode texte et vocal)."""
+    target = Path(path)
+    lock_path = target.parent / f".{target.name}.lock"
+    fd = None
+    try:
+        if exclusive:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        if lock_path.parent.is_dir():
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _atomic_write_text(path, content):
+    """Écriture atomique via fichier temporaire unique + fsync + os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_name = f.name
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, str(target))
+        tmp_name = None
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
 
 def clip(text, n):
     text = " ".join(str(text or "").split())
@@ -90,7 +162,7 @@ def tail_lines(path, size=TAIL):
         if not raw.strip():
             continue
         try:
-            out.append(json.loads(raw))
+            out.append(json.loads(raw.decode("utf-8", errors="replace")))
         except ValueError:
             pass
     return out
@@ -99,7 +171,7 @@ def tail_lines(path, size=TAIL):
 def first_line(path):
     try:
         with open(path, "rb") as f:
-            return json.loads(f.readline())
+            return json.loads(f.readline().decode("utf-8", errors="replace"))
     except (OSError, ValueError):
         return None
 
@@ -2770,13 +2842,17 @@ def load_gemini_key():
     for p, field in (
         (HOME / ".config/caelestia-write/config.json", "api_key"),
         (HOME / ".config/ano-shell/agentos.json", "api_key"),
+        (HOME / ".config/ano-katana-voice/config.json", "api_key"),
+        (HOME / ".config/ano-siri/config.json", "api_key"),
         (HOME / "OUTILS/ANO-GPT/config/api_keys.json", "gemini_api_key"),
     ):
         if p.is_file():
             try:
-                val = (json.loads(p.read_text()).get(field) or "").strip()
-                if val:
-                    return val
+                parsed = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    val = str(parsed.get(field) or "").strip()
+                    if val:
+                        return val
             except (OSError, ValueError):
                 pass
     return ""
@@ -2789,18 +2865,21 @@ def close_agent_window(agent):
     closed = False
     if win:
         addr = win if win.startswith("0x") else f"0x{win}"
-        r = subprocess.run(
-            ["hyprctl", "dispatch", f'hl.dsp.window.kill({{ window = "address:{addr}" }})'],
-            capture_output=True, text=True, timeout=2, check=False,
-        )
-        if r.returncode == 0 and "invalid" not in (r.stdout + r.stderr).lower():
-            closed = True
-        else:
-            r2 = subprocess.run(
-                ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
-                capture_output=True, timeout=2, check=False,
+        try:
+            r = subprocess.run(
+                ["hyprctl", "dispatch", f'hl.dsp.window.kill({{ window = "address:{addr}" }})'],
+                capture_output=True, text=True, errors="replace", timeout=2, check=False,
             )
-            closed = r2.returncode == 0
+            if r.returncode == 0 and "invalid" not in (r.stdout + r.stderr).lower():
+                closed = True
+            else:
+                r2 = subprocess.run(
+                    ["hyprctl", "dispatch", "closewindow", f"address:{addr}"],
+                    capture_output=True, timeout=2, check=False,
+                )
+                closed = r2.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     if pid > 1 and agent.get("kind") != "antigravity":
         try:
             os.kill(pid, signal.SIGTERM)
@@ -3243,9 +3322,21 @@ def tool_run_shell(command, cwd="", timeout=15):
     if _DANGEROUS_SHELL_RE.search(cmd):
         return False, "Commande bloquée par sécurité (destructive sur le système)."
     work = str(cwd or "") if (cwd and os.path.isdir(str(cwd))) else str(HOME)
-    t = max(2, min(30, int(timeout or 15)))
     try:
-        r = subprocess.run(["bash", "-lc", cmd], cwd=work, capture_output=True, text=True, timeout=t, check=False, env=_hypr_env())
+        t = max(2, min(30, int(timeout or 15)))
+    except (TypeError, ValueError):
+        t = 15
+    try:
+        r = subprocess.run(
+            ["bash", "-lc", cmd],
+            cwd=work,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=t,
+            check=False,
+            env=_hypr_env(),
+        )
         out = (r.stdout or "").strip()
         err = (r.stderr or "").strip()
         combined = out if out else err
@@ -3268,45 +3359,45 @@ def tool_system_control(action="state", value=""):
     if act in ("state", "status", "info"):
         parts = []
         try:
-            r = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, timeout=2, check=False)
+            r = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
             if r.returncode == 0 and r.stdout.strip():
                 parts.append(f"Audio: {r.stdout.strip()}")
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         try:
-            r = subprocess.run(["brightnessctl", "-m"], capture_output=True, text=True, timeout=2, check=False)
+            r = subprocess.run(["brightnessctl", "-m"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
             if r.returncode == 0 and r.stdout.strip():
                 cols = r.stdout.strip().splitlines()[0].split(",")
                 if len(cols) >= 4:
                     parts.append(f"Luminosité: {cols[3]}")
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         try:
-            r = subprocess.run(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show", "--active"], capture_output=True, text=True, timeout=2, check=False)
+            r = subprocess.run(["nmcli", "-t", "-f", "NAME,TYPE", "con", "show", "--active"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
             if r.returncode == 0 and r.stdout.strip():
                 parts.append("Réseau: " + ", ".join(r.stdout.strip().splitlines()[:3]))
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         try:
-            r = subprocess.run(["bluetoothctl", "show"], capture_output=True, text=True, timeout=2, check=False)
+            r = subprocess.run(["bluetoothctl", "show"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
             m = re.search(r"Powered:\s*(\w+)", r.stdout or "")
             if m:
                 parts.append(f"Bluetooth: {m.group(1)}")
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         for bat in sorted(Path("/sys/class/power_supply").glob("BAT*")):
             try:
-                cap = (bat / "capacity").read_text().strip()
-                st = (bat / "status").read_text().strip()
+                cap = (bat / "capacity").read_text(encoding="utf-8", errors="replace").strip()
+                st = (bat / "status").read_text(encoding="utf-8", errors="replace").strip()
                 parts.append(f"Batterie: {cap}% ({st})")
                 break
             except OSError:
                 pass
         try:
-            r = subprocess.run(["playerctl", "metadata", "--format", "{{status}} — {{artist}} - {{title}}"], capture_output=True, text=True, timeout=2, check=False)
+            r = subprocess.run(["playerctl", "metadata", "--format", "{{status}} — {{artist}} - {{title}}"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
             if r.returncode == 0 and r.stdout.strip():
                 parts.append(f"Média: {clip(r.stdout.strip(), 80)}")
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
         return True, " | ".join(parts) if parts else "État système indisponible."
 
@@ -3326,10 +3417,10 @@ def tool_system_control(action="state", value=""):
             arg = f"{num}%{sign}" if sign else f"{num}%"
             cmd = ["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", arg]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=2, check=False)
-            cur = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, timeout=2, check=False)
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=2, check=False)
+            cur = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
             return r.returncode == 0, f"Volume réglé ({cur.stdout.strip()})." if r.returncode == 0 else clip(r.stderr, 140)
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             return False, str(exc)[:140]
 
     if act in ("brightness", "luminosite"):
@@ -3340,37 +3431,46 @@ def tool_system_control(action="state", value=""):
         sign, num = m.group(1), m.group(2)
         arg = f"{num}%{sign}" if sign else f"{num}%"
         try:
-            r = subprocess.run(["brightnessctl", "set", arg], capture_output=True, text=True, timeout=2, check=False)
+            r = subprocess.run(["brightnessctl", "set", arg], capture_output=True, text=True, errors="replace", timeout=2, check=False)
             return r.returncode == 0, f"Luminosité réglée ({arg})." if r.returncode == 0 else clip(r.stderr, 140)
-        except OSError as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             return False, str(exc)[:140]
 
     if act == "wifi":
         v = _fold_text(val)
-        if v in ("on", "off"):
-            r = subprocess.run(["nmcli", "radio", "wifi", v], capture_output=True, text=True, timeout=4, check=False)
-            return r.returncode == 0, f"Wi-Fi {'activé' if v == 'on' else 'désactivé'}." if r.returncode == 0 else clip(r.stderr, 140)
-        r = subprocess.run(["nmcli", "radio", "wifi"], capture_output=True, text=True, timeout=2, check=False)
-        return r.returncode == 0, f"Wi-Fi : {r.stdout.strip()}"
+        try:
+            if v in ("on", "off"):
+                r = subprocess.run(["nmcli", "radio", "wifi", v], capture_output=True, text=True, errors="replace", timeout=4, check=False)
+                return r.returncode == 0, f"Wi-Fi {'activé' if v == 'on' else 'désactivé'}." if r.returncode == 0 else clip(r.stderr, 140)
+            r = subprocess.run(["nmcli", "radio", "wifi"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
+            return r.returncode == 0, f"Wi-Fi : {r.stdout.strip()}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)[:140]
 
     if act == "bluetooth":
         v = _fold_text(val)
-        if v in ("on", "off"):
-            r = subprocess.run(["bluetoothctl", "power", v], capture_output=True, text=True, timeout=4, check=False)
-            return r.returncode == 0, f"Bluetooth {'activé' if v == 'on' else 'désactivé'}." if r.returncode == 0 else clip(r.stderr, 140)
-        r = subprocess.run(["bluetoothctl", "show"], capture_output=True, text=True, timeout=2, check=False)
-        m = re.search(r"Powered:\s*(\w+)", r.stdout or "")
-        return True, f"Bluetooth : {m.group(1) if m else 'inconnu'}"
+        try:
+            if v in ("on", "off"):
+                r = subprocess.run(["bluetoothctl", "power", v], capture_output=True, text=True, errors="replace", timeout=4, check=False)
+                return r.returncode == 0, f"Bluetooth {'activé' if v == 'on' else 'désactivé'}." if r.returncode == 0 else clip(r.stderr, 140)
+            r = subprocess.run(["bluetoothctl", "show"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
+            m = re.search(r"Powered:\s*(\w+)", r.stdout or "")
+            return True, f"Bluetooth : {m.group(1) if m else 'inconnu'}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)[:140]
 
     if act == "media":
         sub = _fold_text(val) or "play-pause"
         mapping = {"play": "play", "pause": "pause", "play-pause": "play-pause", "toggle": "play-pause", "next": "next", "suivant": "next", "previous": "previous", "prev": "previous", "precedent": "previous", "stop": "stop"}
         cmd_arg = mapping.get(sub)
-        if not cmd_arg:
-            r = subprocess.run(["playerctl", "metadata", "--format", "{{status}} — {{artist}} - {{title}}"], capture_output=True, text=True, timeout=2, check=False)
-            return r.returncode == 0, r.stdout.strip() or "Aucun lecteur actif."
-        r = subprocess.run(["playerctl", cmd_arg], capture_output=True, text=True, timeout=2, check=False)
-        return r.returncode == 0, f"Média : {cmd_arg}." if r.returncode == 0 else "Aucun lecteur média actif."
+        try:
+            if not cmd_arg:
+                r = subprocess.run(["playerctl", "metadata", "--format", "{{status}} — {{artist}} - {{title}}"], capture_output=True, text=True, errors="replace", timeout=2, check=False)
+                return r.returncode == 0, r.stdout.strip() or "Aucun lecteur actif."
+            r = subprocess.run(["playerctl", cmd_arg], capture_output=True, text=True, errors="replace", timeout=2, check=False)
+            return r.returncode == 0, f"Média : {cmd_arg}." if r.returncode == 0 else "Aucun lecteur média actif."
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)[:140]
 
     if act == "open_app":
         if not val:
@@ -3484,8 +3584,7 @@ def _ensure_desktop_visible(ctx_state):
     """Masque temporairement l'overlay Agent OS pour libérer l'écran et le focus clavier/souris."""
     if not isinstance(ctx_state, dict) or ctx_state.get("overlay_hidden"):
         return
-    if ctx_state.get("stream"):
-        _emit_stream({"event": "overlay_hide"})
+    _emit_ctx(ctx_state, {"event": "overlay_hide"})
     try:
         subprocess.run(
             ["qs", "-c", SHELL_NAME, "ipc", "call", "agentos", "close"],
@@ -3503,8 +3602,7 @@ def _restore_agentos_overlay(ctx_state):
         return
     if not ctx_state.get("overlay_hidden") or ctx_state.get("keep_overlay_closed"):
         return
-    if ctx_state.get("stream"):
-        _emit_stream({"event": "overlay_show"})
+    _emit_ctx(ctx_state, {"event": "overlay_show"})
     try:
         subprocess.run(
             ["qs", "-c", SHELL_NAME, "ipc", "call", "agentos", "open"],
@@ -3905,8 +4003,13 @@ def _wl_copy_nonblocking(text):
             env=_input_env(),
         )
         assert proc.stdin is not None
-        proc.stdin.write(str(text).encode("utf-8"))
-        proc.stdin.close()
+        try:
+            proc.stdin.write(str(text).encode("utf-8"))
+        finally:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
         time.sleep(0.05)
         return True, "Copié dans le presse-papiers."
     except OSError as exc:
@@ -4177,10 +4280,10 @@ def tool_agy_subagent(
 
     cmd.extend(["-p", prompt_txt])
 
-    stream_on = bool(isinstance(ctx_state, dict) and ctx_state.get("stream"))
-    if stream_on:
-        m_hint = f" [{resolved_label}]" if resolved_label else ""
-        _emit_stream({"event": "status", "text": f"Sous-agent AGY{m_hint} en cours ({norm_project(work_dir)})…"})
+    m_hint = f" [{resolved_label}]" if resolved_label else ""
+    start_msg = f"Sous-agent AGY{m_hint} en cours ({norm_project(work_dir)})…"
+    _emit_ctx(ctx_state, {"event": "status", "text": start_msg})
+    _emit_ctx(ctx_state, {"event": "progress", "type": "progress", "tool": "agy_subagent", "text": start_msg})
 
     env = _hypr_env()
     conv_out = conv_arg
@@ -4196,6 +4299,7 @@ def tool_agy_subagent(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
             bufsize=1,
             env=env,
         )
@@ -4204,12 +4308,45 @@ def tool_agy_subagent(
 
     assert proc.stdout is not None and proc.stderr is not None
     hard_deadline = time.monotonic() + t_sec + 25.0
+    stderr_txt = ""
+
+    def _iter_stdout_with_deadline():
+        sel = None
+        try:
+            proc.stdout.fileno()
+            sel = selectors.DefaultSelector()
+            sel.register(proc.stdout, selectors.EVENT_READ)
+        except Exception:  # noqa: BLE001 — StringIO dans les tests unitaires
+            if sel is not None:
+                sel.close()
+                sel = None
+        if sel is None:
+            for raw_line in proc.stdout:
+                if time.monotonic() > hard_deadline:
+                    proc.terminate()
+                    err_lines.append(f"Timeout dur ({t_sec}s) atteint")
+                    break
+                yield raw_line
+            return
+        try:
+            while True:
+                rem = hard_deadline - time.monotonic()
+                if rem <= 0:
+                    proc.terminate()
+                    err_lines.append(f"Timeout dur ({t_sec}s) atteint")
+                    break
+                ready = sel.select(timeout=min(1.0, rem))
+                if not ready:
+                    continue
+                raw_line = proc.stdout.readline()
+                if not raw_line:
+                    break
+                yield raw_line
+        finally:
+            sel.close()
+
     try:
-        for raw_line in proc.stdout:
-            if time.monotonic() > hard_deadline:
-                proc.terminate()
-                err_lines.append(f"Timeout dur ({t_sec}s) atteint")
-                break
+        for raw_line in _iter_stdout_with_deadline():
             line = raw_line.strip()
             if not line:
                 continue
@@ -4228,12 +4365,14 @@ def tool_agy_subagent(
                 init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
                 if init_obj.get("model"):
                     used_model = pretty_model(init_obj["model"]) or str(init_obj["model"])
-                if stream_on:
-                    _emit_stream({"event": "status", "text": f"AGY ({used_model or 'auto'}) connecté · {norm_project(work_dir)}…"})
+                init_msg = f"AGY ({used_model or 'auto'}) connecté · {norm_project(work_dir)}…"
+                _emit_ctx(ctx_state, {"event": "status", "text": init_msg})
+                _emit_ctx(ctx_state, {"event": "progress", "type": "progress", "tool": "agy_subagent", "text": init_msg})
             elif etype in ("tool_use", "tool_call", "tool_start", "action"):
                 tname = ev.get("tool") or ev.get("name") or (ev.get("tool_call") or {}).get("name") or "outil"
-                if stream_on:
-                    _emit_stream({"event": "status", "text": f"AGY · {tool_label(tname, ev.get('input') or ev.get('args'))}…"})
+                step_msg = f"AGY · {tool_label(tname, ev.get('input') or ev.get('args'))}…"
+                _emit_ctx(ctx_state, {"event": "status", "text": step_msg})
+                _emit_ctx(ctx_state, {"event": "progress", "type": "progress", "tool": "agy_subagent", "text": step_msg})
             elif etype in ("text", "message", "assistant", "delta"):
                 txt = ev.get("text") or ev.get("content") or ev.get("delta")
                 if isinstance(txt, str) and txt.strip():
@@ -4243,14 +4382,24 @@ def tool_agy_subagent(
                 final_result = res_obj
                 if res_obj.get("conversation_id"):
                     conv_out = str(res_obj["conversation_id"])
-        stderr_txt = proc.stderr.read().strip()
-        proc.wait(timeout=5)
+        stderr_txt = (proc.stderr.read() or "").strip()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2)
     except Exception as exc:  # noqa: BLE001
         try:
             proc.kill()
         except OSError:
             pass
         return False, f"Erreur sous-agent AGY : {clip(str(exc), 180)}", {"conversation_id": conv_out, "cwd": work_dir}
+    finally:
+        for stream_h in (proc.stdout, proc.stderr):
+            try:
+                stream_h.close()
+            except OSError:
+                pass
 
     if stderr_txt and not err_lines:
         for sl in stderr_txt.splitlines():
@@ -4295,6 +4444,420 @@ def tool_agy_subagent(
     return False, f"Échec sous-agent AGY (code {proc.returncode}) : {clip('; '.join(err_lines) or stderr_txt or 'aucune sortie', 320)}", meta
 
 
+_SEARCH_SKIP_DIRS = {
+    ".git", "node_modules", "__pycache__", ".venv", "venv", "build",
+    "dist", ".cache", "target", ".next", ".mypy_cache", ".pytest_cache",
+}
+
+
+def _python_project_search(query, work_dir, glob="", max_results=30):
+    """Repli Python rapide si ripgrep (`rg`) est absent."""
+    flags = re.IGNORECASE if query == query.lower() else 0
+    try:
+        pattern = re.compile(query, flags)
+    except re.error:
+        pattern = re.compile(re.escape(query), flags)
+    hits = []
+    truncated = False
+    root = Path(work_dir)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SEARCH_SKIP_DIRS and not d.startswith(".git"))
+        for fname in sorted(filenames):
+            full = Path(dirpath) / fname
+            try:
+                rel = str(full.relative_to(root))
+            except ValueError:
+                rel = str(full)
+            if glob and not (fnmatch.fnmatch(fname, glob) or fnmatch.fnmatch(rel, glob)):
+                continue
+            try:
+                if full.stat().st_size > 1024 * 1024:
+                    continue
+                raw = full.read_bytes()
+            except OSError:
+                continue
+            if b"\x00" in raw[:4096]:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            for idx, ln in enumerate(text.splitlines(), start=1):
+                if pattern.search(ln):
+                    hits.append(f"{rel}:{idx}: {clip(ln, 160)}")
+                    if len(hits) >= max_results:
+                        truncated = True
+                        return hits, truncated
+    return hits, truncated
+
+
+def tool_project_search(query, cwd="", glob="", max_results=30):
+    """Recherche rapide dans le projet via `rg` (ou repli Python si `rg` absent)."""
+    q = str(query or "").strip()
+    if not q:
+        return False, "Requête de recherche vide."
+    work_dir = str(cwd or "").strip()
+    if not work_dir or not os.path.isdir(work_dir):
+        work_dir = str(HOME)
+    try:
+        limit = max(1, min(100, int(max_results or 30)))
+    except (TypeError, ValueError):
+        limit = 30
+    glob_s = str(glob or "").strip()
+
+    hits = []
+    truncated = False
+    rg_bin = shutil.which("rg")
+    if rg_bin:
+        base_cmd = [
+            rg_bin, "--no-heading", "--line-number", "--color=never",
+            "--smart-case", "--max-filesize", "1M",
+        ]
+        if glob_s:
+            base_cmd.extend(["-g", glob_s])
+        cmd = [*base_cmd, "--", q, "."]
+        try:
+            r = subprocess.run(cmd, cwd=work_dir, capture_output=True, text=True, errors="replace", timeout=10, check=False)
+            if r.returncode == 2:
+                # Repli en recherche littérale si l'expression régulière est invalide
+                cmd_lit = [*base_cmd, "-F", "--", q, "."]
+                r = subprocess.run(cmd_lit, cwd=work_dir, capture_output=True, text=True, errors="replace", timeout=10, check=False)
+            if r.returncode in (0, 1):
+                for ln in (r.stdout or "").splitlines():
+                    cleaned = ln.removeprefix("./")
+                    hits.append(clip(cleaned, 200))
+                    if len(hits) >= limit:
+                        truncated = True
+                        break
+            else:
+                hits, truncated = _python_project_search(q, work_dir, glob=glob_s, max_results=limit)
+        except (OSError, subprocess.TimeoutExpired):
+            hits, truncated = _python_project_search(q, work_dir, glob=glob_s, max_results=limit)
+    else:
+        hits, truncated = _python_project_search(q, work_dir, glob=glob_s, max_results=limit)
+
+    if not hits:
+        g_note = f" (glob={glob_s})" if glob_s else ""
+        return True, f"Aucun résultat pour « {q} » dans {norm_project(work_dir)}{g_note}."
+    hdr = f"Recherche « {q} » dans {norm_project(work_dir)} ({len(hits)} résultat(s){' · tronqué' if truncated else ''}) :"
+    return True, hdr + "\n" + "\n".join(hits)
+
+
+_SENSITIVE_READ_RE = re.compile(r"(/etc/(?:shadow|gshadow|sudoers)|/\.ssh/id_)")
+
+
+def tool_read_file_snippet(path, start_line=1, end_line=120, cwd=""):
+    """Lecture ciblée et sécurisée d'un extrait de fichier avec numéros de ligne."""
+    raw_path = str(path or "").strip()
+    if not raw_path:
+        return False, "Chemin de fichier manquant."
+
+    base_dir = str(cwd or "").strip()
+    has_base = bool(base_dir and os.path.isdir(base_dir))
+    base_real = os.path.realpath(base_dir if has_base else str(HOME))
+
+    expanded = os.path.expanduser(raw_path)
+    if os.path.isabs(expanded):
+        cand_real = os.path.realpath(expanded)
+    else:
+        cand_real = os.path.realpath(os.path.join(base_real, expanded))
+        if not (cand_real == base_real or cand_real.startswith(base_real + os.sep)):
+            return False, f"Accès refusé : chemin hors du dossier projet ({raw_path})."
+
+    if _SENSITIVE_READ_RE.search(cand_real):
+        return False, "Accès refusé par sécurité sur ce fichier sensible."
+
+    target = Path(cand_real)
+    if not target.exists():
+        return False, f"Fichier introuvable : {raw_path}"
+    if not target.is_file():
+        return False, f"Chemin non lisible (pas un fichier régulier) : {raw_path}"
+
+    try:
+        start = max(1, int(start_line or 1))
+    except (TypeError, ValueError):
+        start = 1
+    try:
+        end = int(end_line or (start + 119))
+    except (TypeError, ValueError):
+        end = start + 119
+    end = min(max(end, start), start + 249)
+
+    try:
+        raw_head = target.read_bytes()[:8192]
+        if b"\x00" in raw_head:
+            return False, f"Fichier binaire non affichable : {raw_path}"
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return False, f"Erreur lecture {raw_path} : {clip(str(exc), 140)}"
+
+    total = len(lines)
+    if total == 0:
+        return True, f"[{raw_path} · fichier vide (0 ligne)]"
+    if start > total:
+        return True, f"[{raw_path} · seulement {total} ligne(s), start_line={start} hors plage]"
+
+    actual_end = min(end, total)
+    snippet = [f"{ln_no:4d} | {lines[ln_no - 1]}" for ln_no in range(start, actual_end + 1)]
+    try:
+        disp = str(target.relative_to(Path(base_real))) if has_base and cand_real.startswith(base_real + os.sep) else raw_path
+    except ValueError:
+        disp = raw_path
+    header = f"[{disp} · lignes {start}-{actual_end} / {total}]"
+    return True, header + "\n" + "\n".join(snippet)
+
+
+def tool_git_inspect(cwd="", action="status", target=""):
+    """Inspecte un dépôt Git : status, diff, log ou branches."""
+    work_dir = str(cwd or "").strip()
+    if not work_dir or not os.path.isdir(work_dir):
+        return False, "Dossier projet introuvable pour git_inspect."
+    try:
+        chk = subprocess.run(
+            ["git", "-C", work_dir, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, errors="replace", timeout=2.0, check=False,
+        )
+        if chk.returncode != 0 or chk.stdout.strip() != "true":
+            return False, f"Ce dossier n'est pas un dépôt Git : {work_dir}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Git indisponible : {clip(str(exc), 140)}"
+
+    act = _fold_text(action or "status")
+    tgt = str(target or "").strip()
+
+    if act in ("status", "statut"):
+        try:
+            r = subprocess.run(
+                ["git", "-C", work_dir, "status", "--short", "--branch"],
+                capture_output=True, text=True, errors="replace", timeout=3.0, check=False,
+            )
+            if r.returncode != 0:
+                return False, clip(r.stderr or "Échec git status", 200)
+            lines = (r.stdout or "").splitlines()
+            if len(lines) <= 1:
+                hdr = lines[0] if lines else f"## {git_branch(work_dir) or 'HEAD'}"
+                return True, f"{hdr}\nArbre de travail propre (aucune modification)."
+            shown = lines[:45]
+            extra = f"\n… (+{len(lines) - 45} ligne(s))" if len(lines) > 45 else ""
+            return True, "\n".join(shown) + extra
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"Échec git status : {clip(str(exc), 140)}"
+
+    if act == "diff":
+        if tgt:
+            d = git_file_diff(work_dir, tgt)
+            if not d.get("ok"):
+                return False, str(d.get("detail") or "Échec git diff.")
+            stat = d.get("stat") or f"+{d.get('added', 0)} / -{d.get('removed', 0)}"
+            raw_diff = d.get("raw") or "\n".join(ln.get("text", "") for ln in d.get("lines", []))
+            return True, f"Diff {tgt} ({stat}) :\n{clip(raw_diff or '(aucune différence)', 2200)}"
+        try:
+            st = subprocess.run(
+                ["git", "-C", work_dir, "diff", "--stat", "HEAD"],
+                capture_output=True, text=True, errors="replace", timeout=3.0, check=False,
+            )
+            df = subprocess.run(
+                ["git", "-C", work_dir, "diff", "--no-color", "HEAD"],
+                capture_output=True, text=True, errors="replace", timeout=4.0, check=False,
+            )
+            if df.returncode != 0:
+                r1 = subprocess.run(["git", "-C", work_dir, "diff", "--no-color"], capture_output=True, text=True, errors="replace", timeout=3.0, check=False)
+                r2 = subprocess.run(["git", "-C", work_dir, "diff", "--no-color", "--cached"], capture_output=True, text=True, errors="replace", timeout=3.0, check=False)
+                raw = ((r1.stdout or "") + "\n" + (r2.stdout or "")).strip()
+                stat_txt = ""
+            else:
+                raw = (df.stdout or "").strip()
+                stat_txt = (st.stdout or "").strip()
+            if not raw and not stat_txt:
+                return True, "Aucune différence par rapport à HEAD."
+            body = f"{stat_txt}\n\n{raw}".strip() if stat_txt else raw
+            return True, body[:2400] + ("\n… [diff tronqué]" if len(body) > 2400 else "")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"Échec git diff : {clip(str(exc), 140)}"
+
+    if act in ("log", "historique", "commits"):
+        count = 15
+        extra_args = []
+        if tgt:
+            if tgt.isdigit():
+                count = max(1, min(50, int(tgt)))
+            elif not tgt.startswith("-"):
+                extra_args = ["--", tgt] if os.path.exists(os.path.join(work_dir, tgt)) else [tgt]
+        try:
+            r = subprocess.run(
+                ["git", "-C", work_dir, "log", "--oneline", "--decorate", "-n", str(count), *extra_args],
+                capture_output=True, text=True, errors="replace", timeout=3.0, check=False,
+            )
+            if r.returncode != 0:
+                return False, clip(r.stderr or "Échec git log", 200)
+            out = (r.stdout or "").strip()
+            return True, out or "Aucun commit trouvé."
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"Échec git log : {clip(str(exc), 140)}"
+
+    if act in ("branches", "branch", "branche"):
+        try:
+            r = subprocess.run(
+                [
+                    "git", "-C", work_dir, "branch", "-a",
+                    "--format=%(HEAD) %(refname:short) (%(committerdate:relative)) %(subject)",
+                ],
+                capture_output=True, text=True, errors="replace", timeout=3.0, check=False,
+            )
+            if r.returncode != 0:
+                return False, clip(r.stderr or "Échec git branch", 200)
+            lines = [ln.rstrip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+            if not lines:
+                return True, "Aucune branche locale."
+            return True, "\n".join(lines[:35])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"Échec git branch : {clip(str(exc), 140)}"
+
+    return False, f"Action git_inspect inconnue : {action} (utilise status, diff, log ou branches)."
+
+
+def tool_parallel_subagents(tasks, cwd="", ctx_state=None):
+    """Lance 2 à 4 sous-agents `agy_subagent` en parallèle sur des tâches indépendantes et agrège résultats/durées."""
+    if not isinstance(tasks, list) or not tasks:
+        return False, "Liste `tasks` vide pour parallel_subagents.", {}
+
+    base_cwd = str(cwd or "").strip()
+    if not base_cwd and isinstance(ctx_state, dict):
+        base_cwd = str(ctx_state.get("default_cwd") or "")
+    if not base_cwd or not os.path.isdir(base_cwd):
+        base_cwd = str(HOME)
+
+    norm_tasks = []
+    for idx, item in enumerate(tasks[:4], start=1):
+        if isinstance(item, str) and item.strip():
+            norm_tasks.append({
+                "index": idx,
+                "role": f"Tâche {idx}",
+                "task": item.strip(),
+                "cwd": base_cwd,
+                "model": "",
+                "effort": "",
+                "mode": "auto",
+                "timeout_s": 180,
+            })
+        elif isinstance(item, dict):
+            t_txt = str(item.get("task") or item.get("prompt") or "").strip()
+            if not t_txt:
+                continue
+            t_cwd = str(item.get("cwd") or base_cwd)
+            if not os.path.isdir(t_cwd):
+                t_cwd = base_cwd
+            try:
+                t_timeout = int(item.get("timeout_s") or 180)
+            except (TypeError, ValueError):
+                t_timeout = 180
+            norm_tasks.append({
+                "index": idx,
+                "role": clip(str(item.get("role") or item.get("title") or f"Sous-agent {idx}"), 48),
+                "task": t_txt,
+                "cwd": t_cwd,
+                "model": str(item.get("model") or ""),
+                "effort": str(item.get("effort") or ""),
+                "mode": str(item.get("mode") or "auto"),
+                "timeout_s": t_timeout,
+            })
+
+    if not norm_tasks:
+        return False, "Aucune tâche valide fournie à parallel_subagents.", {}
+
+    plan_steps = [{"title": f"{t['role']} ({norm_project(t['cwd'])})", "status": "running"} for t in norm_tasks]
+    _emit_ctx(ctx_state, {"event": "plan", "type": "plan", "steps": list(plan_steps)})
+    _emit_ctx(
+        ctx_state,
+        {
+            "event": "progress",
+            "type": "progress",
+            "tool": "parallel_subagents",
+            "text": f"Lancement parallèle de {len(norm_tasks)} sous-agent(s) AGY…",
+        },
+    )
+
+    t0_all = time.monotonic()
+    plan_lock = threading.Lock()
+
+    def _run_one(pos, item):
+        t0 = time.monotonic()
+        child_ctx = {
+            "stream": False,
+            "_emit": ctx_state.get("_emit") if isinstance(ctx_state, dict) else None,
+            "default_cwd": item["cwd"],
+        }
+        try:
+            ok, out, meta = tool_agy_subagent(
+                task=item["task"],
+                cwd=item["cwd"],
+                model=item["model"],
+                effort=item["effort"],
+                mode=item["mode"],
+                timeout_s=item["timeout_s"],
+                ctx_state=child_ctx,
+            )
+        except Exception as exc:  # noqa: BLE001
+            ok, out, meta = False, f"Erreur interne sous-agent : {clip(str(exc), 180)}", {}
+        ms = round((time.monotonic() - t0) * 1000)
+        with plan_lock:
+            plan_steps[pos]["status"] = "done" if ok else "error"
+            snapshot_steps = [dict(s) for s in plan_steps]
+        _emit_ctx(ctx_state, {"event": "plan", "type": "plan", "steps": snapshot_steps})
+        _emit_ctx(
+            ctx_state,
+            {
+                "event": "progress",
+                "type": "progress",
+                "tool": "parallel_subagents",
+                "text": f"{item['role']} : {'OK' if ok else 'Échec'} ({ms} ms)",
+            },
+        )
+        return {
+            "pos": pos,
+            "role": item["role"],
+            "cwd": item["cwd"],
+            "ok": bool(ok),
+            "output": out,
+            "ms": ms,
+            "conversation_id": (meta or {}).get("conversation_id", ""),
+            "model": (meta or {}).get("model", ""),
+        }
+
+    ordered = [None] * len(norm_tasks)
+    max_w = min(4, len(norm_tasks))
+    with ThreadPoolExecutor(max_workers=max_w) as pool:
+        futs = {pool.submit(_run_one, pos, item): pos for pos, item in enumerate(norm_tasks)}
+        for fut in as_completed(futs):
+            res = fut.result()
+            ordered[res["pos"]] = res
+
+    total_ms = round((time.monotonic() - t0_all) * 1000)
+    ok_count = sum(1 for r in ordered if r and r["ok"])
+    lines = [f"[Parallèle · {ok_count}/{len(ordered)} réussi(s) en {total_ms / 1000.0:.1f}s]"]
+    summary_items = []
+    for r in ordered:
+        if not r:
+            continue
+        status_tag = "OK" if r["ok"] else "ÉCHEC"
+        conv_note = f" | conv={r['conversation_id']}" if r["conversation_id"] else ""
+        lines.append(f"\n### {r['role']} [{status_tag} · {r['ms'] / 1000.0:.1f}s{conv_note}]\n{clip(r['output'], 700)}")
+        summary_items.append({
+            "role": r["role"],
+            "ok": r["ok"],
+            "ms": r["ms"],
+            "conversation_id": r["conversation_id"],
+            "model": r["model"],
+        })
+
+    meta_out = {
+        "kind": "agy",
+        "cwd": base_cwd,
+        "count": len(summary_items),
+        "succeeded": ok_count,
+        "total_ms": total_ms,
+        "results": summary_items,
+    }
+    return ok_count > 0, "\n".join(lines), meta_out
+
+
 def _memory_file():
     """Mémoire partagée ANO-GPT si présente, sinon mémoire autonome du shell."""
     lt = ANO_DIR / "memory/long_term.json"
@@ -4336,28 +4899,27 @@ def ano_memory_save(key, value, category="notes"):
         return False, str(exc)[:120]
     valid_cats = {"identity", "preferences", "projects", "relationships", "wishes", "notes"}
     cat = category if category in valid_cats else "notes"
-    try:
-        data = json.loads(lt.read_text(encoding="utf-8")) if lt.is_file() else {}
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    data.setdefault(cat, {})
-    if not isinstance(data[cat], dict):
-        data[cat] = {}
-    data[cat][str(key).strip()[:80]] = {
-        "value": str(value).strip()[:380],
-        "updated": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-    }
-    try:
-        if lt.is_file():
-            shutil.copy2(lt, lt.with_suffix(".json.bak"))
-        tmp = lt.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(lt)
-        return True, f"Mémorisé [{cat}] {key}"
-    except OSError as exc:
-        return False, str(exc)[:120]
+    with _file_lock(lt, exclusive=True):
+        try:
+            data = json.loads(lt.read_text(encoding="utf-8", errors="replace")) if lt.is_file() else {}
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data.setdefault(cat, {})
+        if not isinstance(data[cat], dict):
+            data[cat] = {}
+        data[cat][str(key).strip()[:80]] = {
+            "value": str(value).strip()[:380],
+            "updated": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        }
+        try:
+            if lt.is_file():
+                shutil.copy2(lt, lt.with_suffix(".json.bak"))
+            _atomic_write_text(lt, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            return True, f"Mémorisé [{cat}] {key}"
+        except OSError as exc:
+            return False, str(exc)[:120]
 
 
 def ano_memory_search(query):
@@ -4368,20 +4930,23 @@ def ano_memory_search(query):
     hits = []
     lt = _memory_file()
     if lt.is_file():
-        try:
-            data = json.loads(lt.read_text(encoding="utf-8"))
-            ql = q.lower()
-            for cat, sec in data.items():
-                if not isinstance(sec, dict):
-                    continue
-                for k, v in sec.items():
-                    val = str(v.get("value") if isinstance(v, dict) else v)
-                    if ql in k.lower() or ql in val.lower():
-                        hits.append(f"[{cat}] {k}: {clip(val, 160)}")
-        except (OSError, ValueError):
-            pass
+        with _file_lock(lt, exclusive=False):
+            try:
+                data = json.loads(lt.read_text(encoding="utf-8", errors="replace"))
+                ql = q.lower()
+                if isinstance(data, dict):
+                    for cat, sec in data.items():
+                        if not isinstance(sec, dict):
+                            continue
+                        for k, v in sec.items():
+                            val = str(v.get("value") if isinstance(v, dict) else v)
+                            if ql in k.lower() or ql in val.lower():
+                                hits.append(f"[{cat}] {k}: {clip(val, 160)}")
+            except (OSError, ValueError):
+                pass
     mdb = ANO_DIR / "memory/memory.db"
     if mdb.is_file():
+        con = None
         try:
             con = sqlite3.connect(f"file:{mdb}?mode=ro", uri=True, timeout=0.5)
             cols = [c[0] for c in con.execute("SELECT * FROM memories LIMIT 0").description]
@@ -4393,9 +4958,14 @@ def ano_memory_search(query):
                 ):
                     if txt:
                         hits.append(clip(txt, 180))
-            con.close()
         except sqlite3.Error:
             pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
     return "\n".join(hits[:10]) if hits else f"Aucun souvenir trouvé pour « {q} »."
 
 
@@ -4411,7 +4981,6 @@ def _normalize_ano_params(tool_name, params):
 
 def call_ano_action(tool_name, params):
     """Exécute n'importe quelle action d'ANO-GPT (~/OUTILS/ANO-GPT/actions/*) en chargement paresseux."""
-    import contextlib
     import importlib
     import inspect
     import io
@@ -4561,10 +5130,8 @@ def _load_ano_declarations_cache():
         decls[name] = entry
 
     try:
-        SCHEMA_CACHE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = SCHEMA_CACHE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"mtime": mtime, "decls": decls}, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(SCHEMA_CACHE)
+        with _file_lock(SCHEMA_CACHE, exclusive=True):
+            _atomic_write_text(SCHEMA_CACHE, json.dumps({"mtime": mtime, "decls": decls}, ensure_ascii=False))
     except OSError:
         pass
     return decls
@@ -4747,6 +5314,112 @@ def _native_tool_declarations():
                     "timeout_s": {"type": "INTEGER", "description": "Délai maximal en secondes (défaut: 180, max: 300)"},
                 },
                 "required": ["task"],
+            },
+        },
+        {
+            "name": "parallel_subagents",
+            "description": "Lance 2 à 4 sous-agents `agy_subagent` EN PARALLÈLE sur des tâches indépendantes (ex. audit sécurité + analyse perf + revue tests) et agrège proprement leurs résultats avec durées et statuts.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "tasks": {
+                        "type": "ARRAY",
+                        "description": "Liste de 2 à 4 tâches indépendantes à exécuter simultanément",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "role": {"type": "STRING", "description": "Nom court du rôle (ex. 'Audit sécurité', 'Revue QML')"},
+                                "task": {"type": "STRING", "description": "Instruction détaillée du sous-agent"},
+                                "cwd": {"type": "STRING", "description": "Dossier projet optionnel pour cette tâche"},
+                                "model": {"type": "STRING", "description": "Modèle AGY optionnel"},
+                                "effort": {"type": "STRING", "description": "Effort optionnel (low/medium/high/xhigh)"},
+                                "mode": {"type": "STRING", "enum": ["auto", "accept-edits", "plan"]},
+                            },
+                            "required": ["task"],
+                        },
+                    },
+                    "cwd": {"type": "STRING", "description": "Dossier projet par défaut pour les sous-agents"},
+                },
+                "required": ["tasks"],
+            },
+        },
+        {
+            "name": "project_search",
+            "description": "Recherche ultra-rapide dans le code source d'un projet via `rg` (repli Python si absent) avec filtre glob optionnel. Parfait pour localiser symboles, erreurs, composants ou configurations.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "query": {"type": "STRING", "description": "Mot-clé ou expression régulière à rechercher"},
+                    "cwd": {"type": "STRING", "description": "Chemin du projet (défaut: projet actif)"},
+                    "glob": {"type": "STRING", "description": "Filtre glob optionnel (ex. '*.py', '*.qml', 'shell/**')"},
+                    "max_results": {"type": "INTEGER", "description": "Nombre maximal de correspondances (1..100, défaut: 30)"},
+                },
+                "required": ["query"],
+            },
+        },
+        {
+            "name": "read_file_snippet",
+            "description": "Lit de manière ciblée et sécurisée un extrait de fichier avec numéros de ligne (start_line..end_line, max 250 lignes).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "path": {"type": "STRING", "description": "Chemin relatif au projet ou absolu du fichier"},
+                    "start_line": {"type": "INTEGER", "description": "Première ligne à lire (1-indexé, défaut: 1)"},
+                    "end_line": {"type": "INTEGER", "description": "Dernière ligne à lire (défaut: 120)"},
+                    "cwd": {"type": "STRING", "description": "Dossier projet de référence pour les chemins relatifs"},
+                },
+                "required": ["path"],
+            },
+        },
+        {
+            "name": "git_inspect",
+            "description": "Inspecte rapidement un dépôt Git : statut des fichiers (`status`), diff global ou d'un fichier (`diff`), historique récent (`log`) ou branches (`branches`).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "cwd": {"type": "STRING", "description": "Chemin du dépôt Git (défaut: projet actif)"},
+                    "action": {"type": "STRING", "enum": ["status", "diff", "log", "branches"], "description": "Type d'inspection Git (défaut: status)"},
+                    "target": {"type": "STRING", "description": "Fichier cible pour diff, ou nombre de commits / chemin pour log"},
+                },
+            },
+        },
+        {
+            "name": "swarm_dispatch",
+            "description": "Déploie une escouade structurée d'agents IA interactifs avec rôles distincts et worktrees Git isolés optionnels.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "cwd": {"type": "STRING", "description": "Chemin du dossier projet cible"},
+                    "plan": {
+                        "type": "ARRAY",
+                        "description": "Plan d'escouade (agents, rôles et consignes)",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "kind": {"type": "STRING", "enum": ["agy", "claude", "codex", "copilot", "opencode", "antigravity", "gemini", "aider"]},
+                                "role": {"type": "STRING", "description": "Rôle dans l'escouade"},
+                                "prompt": {"type": "STRING", "description": "Consigne initiale"},
+                                "model": {"type": "STRING"},
+                                "effort": {"type": "STRING"},
+                            },
+                            "required": ["kind"],
+                        },
+                    },
+                    "isolate_worktree": {"type": "BOOLEAN", "description": "true pour isoler chaque agent CLI dans son propre git worktree"},
+                },
+                "required": ["plan"],
+            },
+        },
+        {
+            "name": "broadcast_agents",
+            "description": "Diffuse un même message ou ordre à tous les agents CLI actuellement actifs (optionnellement filtré sur un projet `cwd`).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "message": {"type": "STRING", "description": "Message exact à diffuser"},
+                    "cwd": {"type": "STRING", "description": "Filtre projet optionnel (vide = tous les agents CLI)"},
+                },
+                "required": ["message"],
             },
         },
         {
@@ -4936,25 +5609,52 @@ def _select_tool_declarations(prompt, hist):
 
 
 def load_chat_history():
-    try:
-        arr = json.loads(CHAT_HISTORY.read_text(encoding="utf-8"))
-        return arr if isinstance(arr, list) else []
-    except (OSError, ValueError):
-        return []
+    with _file_lock(CHAT_HISTORY, exclusive=False):
+        try:
+            if not CHAT_HISTORY.is_file():
+                return []
+            arr = json.loads(CHAT_HISTORY.read_text(encoding="utf-8", errors="replace"))
+            return arr if isinstance(arr, list) else []
+        except (OSError, ValueError):
+            return []
 
 
 def save_chat_history(hist):
-    try:
-        CHAT_HISTORY.parent.mkdir(parents=True, exist_ok=True)
-        tmp = CHAT_HISTORY.with_suffix(".tmp")
-        tmp.write_text(json.dumps(hist[-24:], ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(CHAT_HISTORY)
-    except OSError:
-        pass
+    if not isinstance(hist, list):
+        return
+    with _file_lock(CHAT_HISTORY, exclusive=True):
+        try:
+            _atomic_write_text(CHAT_HISTORY, json.dumps(hist[-32:], ensure_ascii=False, indent=2))
+        except OSError:
+            pass
+
+
+def _append_chat_turns(turns):
+    """Ajoute atomiquement un ou plusieurs tours à l'historique partagé (verrou fcntl exclusif)."""
+    if not turns:
+        return []
+    with _file_lock(CHAT_HISTORY, exclusive=True):
+        try:
+            arr = json.loads(CHAT_HISTORY.read_text(encoding="utf-8", errors="replace")) if CHAT_HISTORY.is_file() else []
+            if not isinstance(arr, list):
+                arr = []
+        except (OSError, ValueError):
+            arr = []
+        arr.extend(turns)
+        trimmed = arr[-32:]
+        try:
+            _atomic_write_text(CHAT_HISTORY, json.dumps(trimmed, ensure_ascii=False, indent=2))
+        except OSError:
+            pass
+        return trimmed
 
 
 def clear_chat_history():
-    CHAT_HISTORY.unlink(missing_ok=True)
+    with _file_lock(CHAT_HISTORY, exclusive=True):
+        try:
+            CHAT_HISTORY.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _prune_old_images(contents, keep=2):
@@ -4982,7 +5682,7 @@ _GEMINI_FAST_PROFILES = (
 
 
 def call_gemini_tools(api_key, system_prompt, contents, tool_decls, ctx_state=None):
-    """Appel REST Gemini ultra-rapide (HTTP Keep-Alive persistant + Gemini 3 Flash minimal / 2.5 Flash-Lite)."""
+    """Appel REST Gemini ultra-rapide avec HTTP Keep-Alive, retry backoff exponentiel sur 429/503 et chaîne de modèles de repli."""
     import http.client
 
     profiles = list(_GEMINI_FAST_PROFILES)
@@ -5002,6 +5702,7 @@ def call_gemini_tools(api_key, system_prompt, contents, tool_decls, ctx_state=No
     )
     req_timeout = 26 if has_images else 18
     last_err = "Gemini indisponible"
+    quoted_key = urllib.parse.quote(str(api_key or "").strip(), safe="")
 
     def _get_conn():
         if isinstance(ctx_state, dict):
@@ -5014,58 +5715,103 @@ def call_gemini_tools(api_key, system_prompt, contents, tool_decls, ctx_state=No
         return http.client.HTTPSConnection("generativelanguage.googleapis.com", timeout=req_timeout)
 
     def _reset_conn(c):
-        try:
-            c.close()
-        except OSError:
-            pass
+        if c is not None:
+            try:
+                c.close()
+            except OSError:
+                pass
         if isinstance(ctx_state, dict):
             ctx_state["_http_conn"] = None
 
-    for model, gen_cfg in profiles:
-        payload = {**base_payload, "generationConfig": gen_cfg}
-        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        path = f"/v1beta/models/{model}:generateContent?key={api_key}"
-        for attempt in range(2):
-            conn = _get_conn()
-            conn.timeout = req_timeout
-            try:
-                conn.request(
-                    "POST",
-                    path,
-                    body=raw_body,
-                    headers={"Content-Type": "application/json", "Connection": "keep-alive"},
-                )
-                resp = conn.getresponse()
-                resp_bytes = resp.read()
-                if resp.status == 200:
-                    data = json.loads(resp_bytes.decode("utf-8"))
-                    cand = data["candidates"][0]
-                    content = cand.get("content") or {"role": "model", "parts": []}
-                    if isinstance(ctx_state, dict):
-                        ctx_state["preferred_model"] = model
+    def _retry_delay(resp, base_s):
+        try:
+            ra = resp.getheader("Retry-After")
+            if ra is not None:
+                return max(0.1, min(2.0, float(ra)))
+        except (TypeError, ValueError, AttributeError):
+            pass
+        return base_s
+
+    for chain_pass in range(2):
+        saw_transient = False
+        for model, gen_cfg in profiles:
+            payload = {**base_payload, "generationConfig": gen_cfg}
+            raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            path = f"/v1beta/models/{model}:generateContent?key={quoted_key}"
+            max_attempts = 2
+            for attempt in range(max_attempts):
+                conn = _get_conn()
+                conn.timeout = req_timeout
+                try:
+                    conn.request(
+                        "POST",
+                        path,
+                        body=raw_body,
+                        headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+                    )
+                    resp = conn.getresponse()
+                    resp_bytes = resp.read()
+                    if resp.status == 200:
+                        data = json.loads(resp_bytes.decode("utf-8", errors="replace"))
+                        cands = data.get("candidates") if isinstance(data, dict) else None
+                        if isinstance(cands, list) and cands:
+                            cand = cands[0] or {}
+                            content = cand.get("content") or {"role": "model", "parts": []}
+                            if isinstance(ctx_state, dict):
+                                ctx_state["preferred_model"] = model
+                            else:
+                                _reset_conn(conn)
+                            return content, None
+                        fb = (data.get("promptFeedback") or {}) if isinstance(data, dict) else {}
+                        reason = fb.get("blockReason") or "réponse vide"
+                        last_err = f"Réponse Gemini sans candidat ({reason})"
+                        if not isinstance(ctx_state, dict):
+                            _reset_conn(conn)
+                        break
+
+                    body = resp_bytes.decode("utf-8", errors="replace")[:220]
+                    last_err = f"HTTP {resp.status}: {body or resp.reason}"
                     if not isinstance(ctx_state, dict):
                         _reset_conn(conn)
-                    return content, None
-                body = resp_bytes.decode("utf-8", errors="ignore")[:220]
-                last_err = f"HTTP {resp.status}: {body or resp.reason}"
-                if resp.status in (429, 500, 502, 503, 504):
-                    # Bascule immédiatement vers le modèle rapide suivant au lieu d'attendre
+
+                    if resp.status in (401, 403):
+                        return None, last_err
+                    if resp.status in (500, 502, 503, 504):
+                        saw_transient = True
+                        _reset_conn(conn)
+                        if attempt + 1 < max_attempts:
+                            time.sleep(_retry_delay(resp, 0.35 * (2 ** attempt)))
+                            continue
+                        break
+                    if resp.status == 429:
+                        saw_transient = True
+                        # Sur 429, bascule vite vers le modèle de repli ; backoff si on retente la chaîne
+                        if len(profiles) == 1 and attempt + 1 < max_attempts:
+                            time.sleep(_retry_delay(resp, 0.4 * (2 ** attempt)))
+                            continue
+                        break
+                    # 400 / 404 (modèle indisponible ou option non supportée) -> modèle suivant
                     break
-                break
-            except (http.client.HTTPException, OSError, KeyError, IndexError, ValueError, TimeoutError) as exc:
-                last_err = str(exc)[:180]
-                _reset_conn(conn)
-                if attempt == 0:
-                    continue
-                break
+                except (http.client.HTTPException, OSError, KeyError, IndexError, ValueError, TimeoutError) as exc:
+                    last_err = str(exc)[:180]
+                    _reset_conn(conn)
+                    saw_transient = True
+                    if attempt + 1 < max_attempts:
+                        time.sleep(0.25 * (2 ** attempt))
+                        continue
+                    break
+        if not saw_transient or chain_pass >= 1:
+            break
+        time.sleep(0.5 * (2 ** chain_pass))
     return None, last_err
 
 
 def _execute_commander_call(fname, args, ctx_state):
     """Exécute un functionCall de Katana AI et renvoie (ok, output_str, badge_type, badge_label)."""
     args = args if isinstance(args, dict) else {}
-    agents_by_id = ctx_state["agents_by_id"]
-    default_cwd = ctx_state["default_cwd"]
+    ctx_state = ctx_state if isinstance(ctx_state, dict) else {}
+    agents_by_id = ctx_state.get("agents_by_id") or {}
+    default_cwd = str(ctx_state.get("default_cwd") or "")
 
     if fname == "pc_act":
         steps = args.get("steps") if isinstance(args.get("steps"), list) else []
@@ -5078,6 +5824,10 @@ def _execute_commander_call(fname, args, ctx_state):
 
     if fname == "agy_subagent":
         c = str(args.get("cwd") or default_cwd or str(HOME))
+        try:
+            t_sec = int(args.get("timeout_s") or 180)
+        except (TypeError, ValueError):
+            t_sec = 180
         ok, out, meta = tool_agy_subagent(
             task=str(args.get("task") or ""),
             cwd=c,
@@ -5085,7 +5835,7 @@ def _execute_commander_call(fname, args, ctx_state):
             effort=str(args.get("effort") or ""),
             mode=str(args.get("mode") or "auto"),
             conversation_id=str(args.get("conversation_id") or ""),
-            timeout_s=int(args.get("timeout_s") or 180),
+            timeout_s=t_sec,
             ctx_state=ctx_state,
         )
         if meta:
@@ -5093,11 +5843,72 @@ def _execute_commander_call(fname, args, ctx_state):
         m_lbl = f" [{meta['model']}]" if meta.get("model") else ""
         return ok, out, "agy_subagent", f"AGY sous-agent{m_lbl} · {norm_project(c)}"
 
+    if fname == "parallel_subagents":
+        c = str(args.get("cwd") or default_cwd or str(HOME))
+        tasks = args.get("tasks") if isinstance(args.get("tasks"), list) else []
+        ok, out, meta = tool_parallel_subagents(tasks=tasks, cwd=c, ctx_state=ctx_state)
+        if meta:
+            ctx_state["last_badge_meta"] = meta
+        return ok, out, "parallel_subagents", f"Parallèle AGY ({meta.get('succeeded', 0)}/{meta.get('count', len(tasks))}) · {norm_project(c)}"
+
+    if fname == "project_search":
+        c = str(args.get("cwd") or default_cwd or str(HOME))
+        q = str(args.get("query") or "")
+        ok, out = tool_project_search(
+            query=q,
+            cwd=c,
+            glob=str(args.get("glob") or ""),
+            max_results=args.get("max_results") or 30,
+        )
+        return ok, out, "project_search", f"Recherche · « {clip(q, 30)} » ({norm_project(c)})"
+
+    if fname == "read_file_snippet":
+        c = str(args.get("cwd") or default_cwd or str(HOME))
+        p = str(args.get("path") or "")
+        ok, out = tool_read_file_snippet(
+            path=p,
+            start_line=args.get("start_line") or 1,
+            end_line=args.get("end_line") or 120,
+            cwd=c,
+        )
+        bname = os.path.basename(p.rstrip("/")) or p or "fichier"
+        return ok, out, "read_file_snippet", f"Lecture · {clip(bname, 42)}"
+
+    if fname == "git_inspect":
+        c = str(args.get("cwd") or default_cwd or str(HOME))
+        act = str(args.get("action") or "status")
+        tgt = str(args.get("target") or "")
+        ok, out = tool_git_inspect(cwd=c, action=act, target=tgt)
+        t_note = f" ({clip(tgt, 24)})" if tgt else ""
+        return ok, out, "git_inspect", f"Git {act}{t_note} · {norm_project(c)}"
+
+    if fname == "swarm_dispatch":
+        c = str(args.get("cwd") or default_cwd or str(HOME))
+        plan = args.get("plan") if isinstance(args.get("plan"), list) else []
+        iso = bool(args.get("isolate_worktree", False))
+        res = swarm_dispatch(c, plan, isolate_worktree=iso)
+        ok = bool(res.get("ok"))
+        cnt = int(res.get("count") or 0)
+        lbl = f"Escouade ({cnt} agent(s){' · isolés' if res.get('isolated') else ''}) · {norm_project(c)}"
+        return ok, json.dumps(res, ensure_ascii=False), "swarm", lbl if ok else str(res.get("detail") or "Escouade vide")
+
+    if fname == "broadcast_agents":
+        msg = str(args.get("message") or "")
+        c = str(args.get("cwd") or "")
+        res = broadcast_to_agents(msg, cwd=c)
+        ok = bool(res.get("ok"))
+        detail = str(res.get("detail") or "")
+        return ok, detail or json.dumps(res, ensure_ascii=False), "broadcast", detail or "Diffusion agents"
+
     if fname == "pc_screenshot":
+        try:
+            w_ms = int(args.get("wait_ms") or 0)
+        except (TypeError, ValueError):
+            w_ms = 0
         ok, out = tool_pc_screenshot(
             grid=bool(args.get("grid", True)),
             region=str(args.get("region") or ""),
-            wait_ms=int(args.get("wait_ms") or 0),
+            wait_ms=w_ms,
             ctx_state=ctx_state,
         )
         reg = str(args.get("region") or "").strip()
@@ -5106,6 +5917,10 @@ def _execute_commander_call(fname, args, ctx_state):
 
     if fname == "pc_mouse":
         act = str(args.get("action") or "click")
+        try:
+            amt = int(args.get("amount") or 5)
+        except (TypeError, ValueError):
+            amt = 5
         ok, out = tool_pc_mouse(
             action=act,
             x=args.get("x"),
@@ -5113,7 +5928,7 @@ def _execute_commander_call(fname, args, ctx_state):
             to_x=args.get("to_x"),
             to_y=args.get("to_y"),
             direction=str(args.get("direction") or "down"),
-            amount=int(args.get("amount") or 5),
+            amount=amt,
             coord_space=str(args.get("coord_space") or "norm1000"),
             capture_after=bool(args.get("capture_after", False)),
             ctx_state=ctx_state,
@@ -5136,12 +5951,16 @@ def _execute_commander_call(fname, args, ctx_state):
         return ok, out, "pc_keyboard", f"Clavier · {clip(first_line, 52)}"
 
     if fname == "pc_wait":
+        try:
+            secs = float(args.get("seconds") or 1.0)
+        except (TypeError, ValueError):
+            secs = 1.0
         ok, out = tool_pc_wait(
-            seconds=float(args.get("seconds") or 1.0),
+            seconds=secs,
             capture_after=bool(args.get("capture_after", True)),
             ctx_state=ctx_state,
         )
-        return ok, out, "pc_wait", f"Pause · {float(args.get('seconds') or 1.0):.1f}s"
+        return ok, out, "pc_wait", f"Pause · {secs:.1f}s"
 
     if fname == "hypr_workspace":
         ok, out = tool_hypr_workspace(args.get("action") or "switch", args.get("workspace") or "")
@@ -5309,10 +6128,23 @@ def _execute_commander_call(fname, args, ctx_state):
 
 
 def _emit_stream(obj):
-    print(json.dumps(obj, ensure_ascii=False), flush=True)
+    with _STREAM_LOCK:
+        print(json.dumps(obj, ensure_ascii=False), flush=True)
 
 
-def _friendly_tool_start(fname, args):
+def _emit_ctx(ctx_state, obj):
+    """Émet un événement stream via le callback `_emit` (mode vocal) ou stdout JSON-lines (`stream=True`)."""
+    if not isinstance(ctx_state, dict):
+        return
+    cb = ctx_state.get("_emit")
+    if callable(cb):
+        with contextlib.suppress(Exception):
+            cb(obj)
+    elif ctx_state.get("stream"):
+        _emit_stream(obj)
+
+
+def _friendly_tool_start(fname, args=None):
     args = args if isinstance(args, dict) else {}
     if fname == "pc_act":
         steps = args.get("steps") if isinstance(args.get("steps"), list) else []
@@ -5322,12 +6154,32 @@ def _friendly_tool_start(fname, args):
         m = str(args.get("model") or "")
         tag = f" [{m}]" if m else ""
         return f"Délégation au sous-agent AGY{tag} ({c})…"
+    if fname == "parallel_subagents":
+        tasks = args.get("tasks") if isinstance(args.get("tasks"), list) else []
+        return f"Exécution parallèle de {len(tasks)} sous-agent(s) AGY…"
+    if fname == "project_search":
+        return f"Recherche projet : « {clip(args.get('query') or '', 34)} »…"
+    if fname == "read_file_snippet":
+        p = str(args.get("path") or "")
+        return f"Lecture de {os.path.basename(p.rstrip('/')) or p or 'fichier'}…"
+    if fname == "git_inspect":
+        act = str(args.get("action") or "status")
+        tgt = str(args.get("target") or "")
+        return f"Inspection Git ({act}{(' · ' + clip(tgt, 24)) if tgt else ''})…"
+    if fname == "swarm_dispatch":
+        plan = args.get("plan") if isinstance(args.get("plan"), list) else []
+        return f"Déploiement escouade ({len(plan)} agent(s))…"
+    if fname == "broadcast_agents":
+        return f"Diffusion aux agents : « {clip(args.get('message') or '', 32)} »…"
     if fname == "pc_screenshot":
         return "Capture et analyse visuelle de l'écran…"
     if fname == "pc_mouse":
         act = str(args.get("action") or "click")
         if args.get("x") is not None and args.get("y") is not None:
-            return f"Souris ({act}) à ({round(float(args['x']))}, {round(float(args['y']))})…"
+            try:
+                return f"Souris ({act}) à ({round(float(args['x']))}, {round(float(args['y']))})…"
+            except (TypeError, ValueError):
+                pass
         return f"Souris ({act})…"
     if fname == "pc_keyboard":
         act = str(args.get("action") or "type")
@@ -5335,7 +6187,11 @@ def _friendly_tool_start(fname, args):
             return f"Saisie clavier : « {clip(args.get('text') or '', 28)} »…"
         return f"Clavier ({args.get('key') or act})…"
     if fname == "pc_wait":
-        return f"Attente ({float(args.get('seconds') or 1.0):.1f} s)…"
+        try:
+            sec = float(args.get("seconds") or 1.0)
+        except (TypeError, ValueError):
+            sec = 1.0
+        return f"Attente ({sec:.1f} s)…"
     if fname == "agent_dispatch":
         return f"Déploiement de {str(args.get('kind') or 'agent').upper()}…"
     if fname == "agent_send":
@@ -5356,12 +6212,27 @@ def _friendly_tool_start(fname, args):
         return f"Bureau Hyprland ({args.get('workspace') or args.get('action') or ''})…"
     if fname == "hypr_windows":
         return f"Fenêtres ({args.get('action') or ''})…"
+    if fname == "shell_control":
+        return f"Shell ({args.get('action') or ''})…"
+    if fname == "system_control":
+        return f"Système ({args.get('action') or 'state'})…"
+    if fname == "memory_save":
+        return f"Mémorisation ({clip(args.get('key') or 'note', 28)})…"
+    if fname == "memory_search":
+        return f"Recherche mémoire : « {clip(args.get('query') or '', 28)} »…"
     if fname == "run_shell":
         return f"Commande : {clip(args.get('command') or '', 42)}…"
+    if fname == "ano_tool_call":
+        return f"Action ANO ({args.get('tool_name') or '…'})…"
     return f"Action : {fname}…"
 
 
-def _extract_badge_meta(fname, args):
+def friendly_tool_label(fname, args=None):
+    """Libellé français convivial pour un appel d'outil Katana (API publique pour le moteur vocal)."""
+    return _friendly_tool_start(fname, args)
+
+
+def _extract_badge_meta(fname, args=None):
     args = args if isinstance(args, dict) else {}
     meta = {}
     if args.get("agent_id"):
@@ -5372,11 +6243,217 @@ def _extract_badge_meta(fname, args):
         meta["cwd"] = str(args["cwd"])
     elif fname in ("agent_dispatch", "agent_swarm") and not meta.get("kind") and isinstance(args.get("kinds"), list) and args["kinds"]:
         meta["kind"] = str(args["kinds"][0]).lower()
+    elif fname == "swarm_dispatch" and not meta.get("kind") and isinstance(args.get("plan"), list):
+        for item in args["plan"]:
+            if isinstance(item, dict) and item.get("kind"):
+                meta["kind"] = str(item["kind"]).lower()
+                break
     return meta
 
 
+def extract_badge_meta(fname, args=None):
+    """Métadonnées structurées de badge pour un outil Katana (API publique pour le moteur vocal)."""
+    return _extract_badge_meta(fname, args)
+
+
+_SERIAL_TOOLS = {
+    "shell_control",
+    "agent_dispatch",
+    "agent_swarm",
+    "swarm_dispatch",
+    "agent_send",
+    "broadcast_agents",
+    "agent_set_model",
+    "agent_close",
+    "agent_stop",
+    "agent_focus",
+    "agent_permission",
+    "ano_tool_call",
+    "open_app",
+    "close_app",
+    "computer_control",
+    "desktop_control",
+    "browser_control",
+    "hypr_orchestrator",
+    "capture_control",
+    "screen_process",
+    "computer_settings",
+}
+
+
+def _is_parallel_safe_tool(fname, args=None):
+    """Indique si un appel d'outil peut s'exécuter en parallèle (non-GUI et sans mutation de fenêtre/bureau)."""
+    name = str(fname or "")
+    args = args if isinstance(args, dict) else {}
+    if not name or name.startswith("pc_") or name in _SERIAL_TOOLS:
+        return False
+    if name == "hypr_workspace":
+        return _fold_text(args.get("action") or "switch") in ("list", "status", "info", "current")
+    if name == "hypr_windows":
+        return _fold_text(args.get("action") or "list") in ("list", "status")
+    if name == "system_control":
+        return _fold_text(args.get("action") or "state") in ("state", "status", "info", "weather")
+    return True
+
+
+def _build_compact_project_git_context(cwd):
+    """Construit un contexte Git ultra-compact pour le dossier projet actif."""
+    if not cwd or not os.path.isdir(cwd):
+        return {}
+    branch = git_branch(cwd)
+    if not branch:
+        return {}
+    entries = git_status_entries(cwd)
+    return {
+        "project": norm_project(cwd),
+        "branch": branch,
+        "dirty": len(entries),
+        "files": [e["path"] for e in entries[:6]],
+    }
+
+
+def _execute_tool_batch(fcalls, ctx_state, stream=False):
+    """Exécute un lot de functionCall : parallèle (ThreadPoolExecutor) pour les outils non-GUI, séquentiel pour GUI/Hyprland."""
+    calls = []
+    for fc in (fcalls or [])[:8]:
+        fname = str(fc.get("name") or "")
+        fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+        calls.append((fname, fargs))
+    if not calls:
+        return []
+
+    plan_steps = [
+        {"title": clip(_friendly_tool_start(fn, fa).rstrip("…"), 64), "status": "pending"}
+        for fn, fa in calls
+    ]
+    plan_lock = threading.Lock()
+    if stream:
+        _emit_ctx(ctx_state, {"event": "plan", "type": "plan", "steps": [dict(s) for s in plan_steps]})
+
+    def _run_call(idx, fname, fargs, isolated_ctx):
+        t0 = time.monotonic()
+        start_lbl = _friendly_tool_start(fname, fargs)
+        with plan_lock:
+            plan_steps[idx]["status"] = "running"
+            snap_steps = [dict(s) for s in plan_steps]
+        if stream:
+            _emit_ctx(ctx_state, {"event": "plan", "type": "plan", "steps": snap_steps})
+            _emit_ctx(ctx_state, {"event": "tool_start", "name": fname, "label": start_lbl})
+            _emit_ctx(ctx_state, {"event": "progress", "type": "progress", "tool": fname, "text": start_lbl})
+
+        local_ctx = (
+            {
+                "agents_by_id": ctx_state.get("agents_by_id") or {},
+                "default_cwd": ctx_state.get("default_cwd") or "",
+                "stream": bool(ctx_state.get("stream")),
+                "_emit": ctx_state.get("_emit"),
+                "overlay_hidden": bool(ctx_state.get("overlay_hidden")),
+                "keep_overlay_closed": bool(ctx_state.get("keep_overlay_closed")),
+                "pending_images": [],
+                "last_badge_meta": None,
+            }
+            if isolated_ctx
+            else ctx_state
+        )
+        if not isolated_ctx:
+            local_ctx["last_badge_meta"] = None
+
+        try:
+            ok, out, btype, blabel = _execute_commander_call(fname, fargs, local_ctx)
+        except SystemExit:
+            ok, out, btype, blabel = False, f"Échec {fname}", fname, f"Échec {fname}"
+        except Exception as exc:  # noqa: BLE001
+            ok, out, btype, blabel = False, clip(str(exc), 220), fname, f"Erreur {fname}"
+
+        ms = round((time.monotonic() - t0) * 1000)
+        dyn_meta = local_ctx.pop("last_badge_meta", None) or {}
+        badge_meta = {
+            **_extract_badge_meta(fname, fargs),
+            **{k: v for k, v in dyn_meta.items() if k in ("agent_id", "kind", "cwd") and v},
+        }
+        badge = {"type": btype, "ok": bool(ok), "label": blabel, "ms": ms, **badge_meta}
+        summary = clip(blabel or out, 180)
+
+        with plan_lock:
+            plan_steps[idx]["status"] = "done" if ok else "error"
+            snap_steps_done = [dict(s) for s in plan_steps]
+        if stream:
+            _emit_ctx(ctx_state, {"event": "tool_done", **badge})
+            _emit_ctx(
+                ctx_state,
+                {
+                    "event": "tool_end",
+                    "type": "tool_end",
+                    "name": fname,
+                    "ok": bool(ok),
+                    "ms": ms,
+                    "summary": summary,
+                    "label": blabel,
+                },
+            )
+            _emit_ctx(ctx_state, {"event": "plan", "type": "plan", "steps": snap_steps_done})
+
+        return {
+            "idx": idx,
+            "name": fname,
+            "ok": bool(ok),
+            "output": out,
+            "badge": badge,
+            "ms": ms,
+            "summary": summary,
+            "pending_images": local_ctx.pop("pending_images", []) if isolated_ctx else [],
+            "last_agy_conv_id": local_ctx.get("last_agy_conv_id") if isolated_ctx else None,
+        }
+
+    # Découpe en segments consécutifs : les outils non-GUI indépendants tournent en parallèle,
+    # les outils GUI / mutateurs Hyprland restent strictement séquentiels dans l'ordre exact.
+    segments = []
+    cur_par = []
+    for idx, (fname, fargs) in enumerate(calls):
+        if _is_parallel_safe_tool(fname, fargs):
+            cur_par.append((idx, fname, fargs))
+        else:
+            if cur_par:
+                segments.append(("parallel", cur_par))
+                cur_par = []
+            segments.append(("serial", [(idx, fname, fargs)]))
+    if cur_par:
+        segments.append(("parallel", cur_par))
+
+    results = [None] * len(calls)
+    for mode, seg in segments:
+        if mode == "parallel" and len(seg) > 1:
+            if stream:
+                _emit_ctx(
+                    ctx_state,
+                    {
+                        "event": "progress",
+                        "type": "progress",
+                        "tool": "parallel_batch",
+                        "text": f"Exécution parallèle de {len(seg)} outils…",
+                    },
+                )
+            with ThreadPoolExecutor(max_workers=min(4, len(seg))) as pool:
+                futs = [pool.submit(_run_call, idx, fn, fa, True) for idx, fn, fa in seg]
+                for fut in as_completed(futs):
+                    res = fut.result()
+                    results[res["idx"]] = res
+            # Fusionne les métadonnées produites par les threads vers ctx_state sur le thread principal
+            for idx, _, _ in seg:
+                r = results[idx]
+                if r and r["pending_images"]:
+                    ctx_state.setdefault("pending_images", []).extend(r["pending_images"])
+                if r and r["last_agy_conv_id"]:
+                    ctx_state["last_agy_conv_id"] = r["last_agy_conv_id"]
+        else:
+            for idx, fname, fargs in seg:
+                results[idx] = _run_call(idx, fname, fargs, False)
+
+    return [r for r in results if r is not None]
+
+
 def commander(prompt, default_cwd="", stream=False):
-    """Commandant IA (Katana AI) : Function Calling natif multi-étapes, flotte agents, Hyprland, Shell et tout ANO-GPT."""
+    """Commandant IA (Katana AI) : Function Calling natif multi-étapes, exécution parallèle, flotte agents, Computer Use Turbo et tout ANO-GPT."""
     prompt = (prompt or "").strip()
     if not prompt:
         res = {"ok": False, "reply": "Écris une instruction pour le Commandant IA.", "executed": []}
@@ -5404,9 +6481,11 @@ def commander(prompt, default_cwd="", stream=False):
     ano_mem = load_ano_long_term_summary()
     active_ws = _hypr_json("activeworkspace") or {}
     clients = _hypr_json("clients") or []
+    workspace_git = _build_compact_project_git_context(default_cwd)
 
     ctx = {
         "default_cwd": default_cwd,
+        "workspace_git": workspace_git,
         "active_workspace": active_ws.get("id"),
         "windows": [
             {"addr": c.get("address"), "class": c.get("class"), "title": clip(c.get("title") or "", 40), "ws": (c.get("workspace") or {}).get("id")}
@@ -5426,25 +6505,25 @@ def commander(prompt, default_cwd="", stream=False):
 
     has_ano = ANO_DIR.is_dir()
     extra_ano_line = (
-        f"3) Toutes les actions et la mémoire partagée d'ANO-GPT (apps, réglages, musique, YouTube, navigateur, fichiers, web, météo, rappels, mails, agenda, GitHub, téléphone, vision écran…).\n"
+        f"4) Toutes les actions et la mémoire partagée d'ANO-GPT (apps, réglages, musique, YouTube, navigateur, fichiers, web, météo, rappels, mails, agenda, GitHub, téléphone, vision écran…).\n"
         f"Liste complète des outils ANO-GPT accessibles aussi via `ano_tool_call` : {', '.join(sorted(set(ANO_TOOLS) | set(ANO_RELAYED)))}.\n\n"
         if has_ano
-        else "3) Contrôle système complet autonome via `system_control` (état PC, volume, luminosité, Wi-Fi, Bluetooth, média, apps, météo, notifications) et `run_shell`.\n\n"
+        else "4) Contrôle système complet autonome via `system_control` (état PC, volume, luminosité, Wi-Fi, Bluetooth, média, apps, météo, notifications) et `run_shell`.\n\n"
     )
     system = (
-        "Tu es Katana AI, le Commandant IA omnipotent d'Agent OS sur Arch Linux / Hyprland.\n"
-        "Tu as le contrôle COMPLET du PC et des agents :\n"
+        "Tu es Katana AI, le Commandant IA omnipotent d'Agent OS sur Arch Linux / Hyprland (mode texte ET vocal Live synchronisé).\n"
+        "Tu as le contrôle COMPLET du PC, du code et des agents :\n"
         "1) Contrôle visuel TURBO du bureau (VRAI Computer Use temps réel) : voir l'écran réel (`pc_screenshot` avec grille 0..1000 et zoom `region`), exécuter des lots d'actions GUI en UN SEUL appel (`pc_act` : clic + saisie + Entrée + pause + capture d'un seul trait), souris (`pc_mouse`), clavier (`pc_keyboard` avec accents FR/XWayland) et attente (`pc_wait`). Agent OS se masque automatiquement dès que tu utilises `pc_*`, puis revient à la fin.\n"
-        "2) Sous-agent officiel Antigravity (`agy_subagent`) : officiellement autorisé par `antigravity.google/terms`, il délègue une vraie mission autonome complète au CLI `agy` (Gemini 4 Neon/Hydrogen/Carbon, Claude Opus/Sonnet 5.5, avec accès fichiers/terminal/web/MCP/navigateur) et te RENVOIE son résultat complet + `conversation_id` directement dans Agent OS (sans ouvrir de terminal). Utilise aussi la flotte d'agents (`agent_dispatch`, `agent_send`, `agent_set_model`, `agent_swarm`, etc.) quand l'utilisateur veut ouvrir ou piloter un agent interactif.\n"
-        "3) Tout Hyprland et le shell Caelestia / Ano Shell : changer de bureau (`hypr_workspace`), gérer les fenêtres (`hypr_windows`), piloter les panneaux/réglages/verre/minuteur/focus (`shell_control`), réglages rapides (`system_control`), exécuter toute commande sûre (`run_shell`).\n"
+        "2) Code, Git & Sous-agents parallèles : recherche éclair dans le code (`project_search`), lecture ciblée (`read_file_snippet`), inspection Git (`git_inspect`), sous-agent autonome officiel (`agy_subagent`) et escouade parallèle (`parallel_subagents`, 2 à 4 `agy_subagent` simultanés). Les appels d'outils non-GUI indépendants dans un même tour sont exécutés EN PARALLÈLE automatiquement — regroupe tes lectures/recherches indépendantes dans le même tour !\n"
+        "3) Flotte d'agents interactifs (`agent_dispatch`, `swarm_dispatch`, `broadcast_agents`, `agent_send`, `agent_set_model`, `agent_detail`, etc.) + Hyprland (`hypr_workspace`, `hypr_windows`) + Shell Caelestia / Ano (`shell_control`, `system_control`, `run_shell`).\n"
         f"{extra_ano_line}"
         f"MÉMOIRE LONG TERME :\n{ano_mem or '(aucune entrée)'}\n\n"
         "RÈGLES IMPÉRATIVES :\n"
         "- AGIS VRAIMENT via les outils mis à ta disposition. Ne prétends JAMAIS avoir fait une action sans l'avoir réellement exécutée ET vérifiée.\n"
-        "- QUAND DÉLÉGUER À `agy_subagent` (prioritaire sur le clic manuel quand l'objectif est une vraie tâche agent) :\n"
-        "  • Pour toute mission de code, audit, correction de bug, création de fonctionnalité, analyse de projet, recherche approfondie ou tâche multi-étapes confiée à Antigravity/AGY : appelle `agy_subagent(task=..., cwd=..., model=..., mode=...)` pour confier la tâche à `agy` et rapporter directement le résultat dans Agent OS.\n"
-        "  • Si l'utilisateur veut continuer la même discussion AGY, réutilise le `conversation_id` retourné.\n"
-        "  • En revanche, si l'utilisateur demande explicitement d'ouvrir un terminal interactif (`« ouvre agy dans kitty »`), utilise `agent_dispatch(kind='agy', ...)`.\n"
+        "- QUAND UTILISER `project_search` / `read_file_snippet` / `git_inspect` vs `agy_subagent` / `parallel_subagents` :\n"
+        "  • Pour inspecter rapidement un dépôt, vérifier un diff, trouver un symbole ou lire un extrait : utilise directement `project_search`, `read_file_snippet` et `git_inspect` (en parallèle si indépendant).\n"
+        "  • Pour une vraie mission autonome (coder, auditer, déboguer, refactorer) : appelle `agy_subagent(task=..., cwd=..., model=..., mode=...)` — ou `parallel_subagents` si la demande se découpe en 2 à 4 chantiers indépendants.\n"
+        "  • Si l'utilisateur veut continuer la même discussion AGY, réutilise le `conversation_id` retourné. S'il demande d'ouvrir un terminal interactif, utilise `agent_dispatch`.\n"
         "- PROTOCOLE COMPUTER USE PRÉCIS & RAPIDE (pour piloter toute application graphique — Antigravity App, Chrome, Spotify, paramètres, bouton, champ texte) :\n"
         "  1. Focus ou ouvre la fenêtre cible (`hypr_windows(action='focus', target=...)`, `system_control(action='open_app', ...)`, ou `agent_dispatch`).\n"
         "  2. Appelle `pc_screenshot(grid=true)` pour VOIR l'écran réel (repère 0..1000 : X gauche→droite, Y haut→bas ; un anneau orange indique la position exacte du curseur).\n"
@@ -5526,34 +6605,26 @@ def commander(prompt, default_cwd="", stream=False):
 
             # Conserver le tour exact du modèle (y compris thoughtSignature pour Gemini 2.5/3.x)
             contents.append(model_content)
-            resp_parts = []
-            ctx_state["pending_images"] = []
             for fc in fcalls[:8]:
-                fname = str(fc.get("name") or "")
-                fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-                if fname == "agy_subagent":
-                    # Laisse le temps au sous-agent AGY de finir sa tâche autonome (jusqu'à 5 min)
-                    deadline = max(deadline, time.monotonic() + max(180.0, float(fargs.get("timeout_s") or 180) + 35.0))
-                if stream:
-                    _emit_stream({"event": "tool_start", "name": fname, "label": _friendly_tool_start(fname, fargs)})
-                ctx_state["last_badge_meta"] = None
-                try:
-                    ok, out, btype, blabel = _execute_commander_call(fname, fargs, ctx_state)
-                except SystemExit:
-                    ok, out, btype, blabel = False, f"Échec {fname}", fname, f"Échec {fname}"
-                except Exception as exc:  # noqa: BLE001
-                    ok, out, btype, blabel = False, clip(str(exc), 220), fname, f"Erreur {fname}"
-                dyn_meta = ctx_state.pop("last_badge_meta", None) or {}
-                badge_meta = {**_extract_badge_meta(fname, fargs), **{k: v for k, v in dyn_meta.items() if k in ("agent_id", "kind", "cwd") and v}}
-                badge = {"type": btype, "ok": bool(ok), "label": blabel, **badge_meta}
-                executed.append(badge)
-                if stream:
-                    _emit_stream({"event": "tool_done", **badge})
-                resp_cap = 2600 if fname == "agy_subagent" else 1400
+                fn = str(fc.get("name") or "")
+                fa = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                if fn in ("agy_subagent", "parallel_subagents"):
+                    try:
+                        extra_t = max(180.0, float(fa.get("timeout_s") or 180) + 45.0)
+                    except (TypeError, ValueError):
+                        extra_t = 225.0
+                    deadline = max(deadline, time.monotonic() + extra_t)
+
+            ctx_state["pending_images"] = []
+            batch_res = _execute_tool_batch(fcalls[:8], ctx_state, stream=stream)
+            resp_parts = []
+            for item in batch_res:
+                executed.append(item["badge"])
+                resp_cap = 2600 if item["name"] in ("agy_subagent", "parallel_subagents") else 1400
                 resp_parts.append({
                     "functionResponse": {
-                        "name": fname,
-                        "response": {"ok": bool(ok), "result": clip(out, resp_cap)},
+                        "name": item["name"],
+                        "response": {"ok": item["ok"], "result": clip(item["output"], resp_cap)},
                     }
                 })
 
@@ -5592,9 +6663,11 @@ def commander(prompt, default_cwd="", stream=False):
         else:
             reply = "Aucune action nécessaire."
 
-    hist.append({"role": "user", "text": prompt, "executed": [], "ts": int(time.time() * 1000)})
-    hist.append({"role": "ai", "text": reply, "executed": executed, "ts": int(time.time() * 1000)})
-    save_chat_history(hist)
+    now_ms = int(time.time() * 1000)
+    _append_chat_turns([
+        {"role": "user", "text": prompt, "executed": [], "source": "text", "ts": now_ms},
+        {"role": "ai", "text": reply, "executed": executed, "source": "text", "ts": now_ms + 1},
+    ])
 
     res = {"ok": True, "reply": reply, "executed": executed}
     if stream:
@@ -5602,22 +6675,213 @@ def commander(prompt, default_cwd="", stream=False):
     return res
 
 
+# ───────────────────────── Pont Vocal Katana Live (`bin/ano-katana-voice`) ─────────────────────────
+
+def get_voice_tool_bundle(cwd=""):
+    """Retourne les déclarations d'outils Gemini sanitizées et le contexte système compact pour le mode vocal Katana Live."""
+    raw_decls = list(_native_tool_declarations())
+    seen_names = {d["name"] for d in raw_decls if isinstance(d, dict) and d.get("name")}
+    ano_cache = _load_ano_declarations_cache()
+    for name in ANO_CORE_TOOLS:
+        if name in ano_cache and name not in seen_names:
+            raw_decls.append(ano_cache[name])
+            seen_names.add(name)
+
+    sanitized_decls = []
+    for d in raw_decls:
+        if not isinstance(d, dict) or not d.get("name"):
+            continue
+        entry = {
+            "name": str(d["name"]),
+            "description": clip(d.get("description") or d["name"], 280),
+        }
+        raw_params = d.get("parameters")
+        if isinstance(raw_params, dict) and isinstance(raw_params.get("properties"), dict) and raw_params["properties"]:
+            clean_p = _sanitize_schema(raw_params)
+            if clean_p.get("type") == "OBJECT" and clean_p.get("properties"):
+                entry["parameters"] = clean_p
+        sanitized_decls.append(entry)
+
+    work_dir = str(cwd or "").strip()
+    if work_dir and not os.path.isdir(work_dir):
+        work_dir = ""
+    git_ctx = _build_compact_project_git_context(work_dir) if work_dir else {}
+    snap = snapshot({})
+    active_agents = [a for a in snap.get("agents") or [] if a.get("alive") or a.get("status") != "idle"][:8]
+    perms = snap.get("perms") or []
+    active_ws = _hypr_json("activeworkspace") or {}
+    active_win = _hypr_json("activewindow") or {}
+    ano_mem = load_ano_long_term_summary()[:900]
+
+    lines = [
+        "Tu es Katana AI en mode vocal temps réel (Katana Live) dans Agent OS sur Arch Linux / Hyprland.",
+        "Style vocal : réponds en français naturel, concis, fluide et direct (phrases courtes faciles à écouter ; pas de gros blocs markdown ni de listes interminables à l'oral).",
+        "Capacités complètes : Computer Use Turbo (`pc_screenshot`, `pc_act`, `pc_mouse`, `pc_keyboard`, `pc_wait`), code & Git (`project_search`, `read_file_snippet`, `git_inspect`), sous-agents autonomes (`agy_subagent`, `parallel_subagents`), flotte d'agents (`agent_dispatch`, `swarm_dispatch`, `broadcast_agents`, `agent_send`, `agent_set_model`, `agent_detail`), Hyprland (`hypr_workspace`, `hypr_windows`), Shell (`shell_control`), Système (`system_control`, `run_shell`), mémoire (`memory_save`, `memory_search`) et actions ANO-GPT.",
+        "Règles vocales impératives :",
+        "- Agis immédiatement avec tes outils sans demander de confirmation inutile (sauf action destructive irréversible).",
+        "- Avant une action longue (`agy_subagent`, `parallel_subagents`, `swarm_dispatch`), préviens très brièvement (ex. « Je lance deux sous-agents en parallèle… »).",
+        "- Ne prétends JAMAIS qu'une action est faite sans l'avoir exécutée et vérifiée. Rapporte le résultat réel en 1 à 3 phrases claires.",
+        "- Pour le pilotage d'interface graphique, commence toujours par `pc_screenshot` pour voir l'écran réel avant d'agir.",
+    ]
+
+    state_bits = []
+    if work_dir:
+        if git_ctx:
+            dirty_txt = f", {git_ctx['dirty']} modifié(s)" if git_ctx.get("dirty") else ", propre"
+            state_bits.append(f"Projet actif : {git_ctx['project']} ({work_dir}) · branche `{git_ctx['branch']}`{dirty_txt}")
+            if git_ctx.get("files"):
+                state_bits.append("Fichiers modifiés : " + ", ".join(git_ctx["files"]))
+        else:
+            state_bits.append(f"Dossier actif : {norm_project(work_dir)} ({work_dir})")
+    if active_ws.get("id") is not None:
+        win_desc = f" | Fenêtre active : {active_win.get('class', '?')} ({clip(active_win.get('title') or '', 40)})" if active_win.get("address") else ""
+        state_bits.append(f"Bureau Hyprland : {active_ws.get('id')}{win_desc}")
+    if active_agents:
+        ag_lines = [
+            f"{a['id']} [{a['kind']}/{a['status']}] {a['project']}" + (f" · {a['tool']}" if a.get("tool") else "")
+            for a in active_agents
+        ]
+        state_bits.append("Agents en direct : " + " ; ".join(ag_lines))
+    else:
+        state_bits.append("Agents en direct : aucun agent actif.")
+    if perms:
+        p_lines = [f"{p.get('id')}: {p.get('project')} ({p.get('label')})" for p in perms[:4]]
+        state_bits.append("Permissions en attente : " + " ; ".join(p_lines))
+    if ano_mem:
+        state_bits.append("Mémoire long terme :\n" + ano_mem)
+
+    system_context = "\n".join(lines) + "\n\nCONTEXTE EN DIRECT :\n" + "\n".join(state_bits)
+    return {
+        "declarations": sanitized_decls,
+        "system_context": system_context,
+    }
+
+
+def restore_voice_overlay(ctx_state):
+    """Réaffiche l'overlay Agent OS après un lot d'outils Computer Use en mode vocal."""
+    _restore_agentos_overlay(ctx_state)
+
+
+def execute_voice_tool(fname, args=None, ctx_state=None, emit=None):
+    """Exécute un outil Katana depuis le démon vocal `ano-katana-voice` et retourne un résultat structuré."""
+    t0 = time.monotonic()
+    name = str(fname or "").strip()
+    fargs = args if isinstance(args, dict) else {}
+
+    caller_ctx = isinstance(ctx_state, dict)
+    ctx = ctx_state if caller_ctx else {}
+    if not ctx.get("default_cwd"):
+        ctx["default_cwd"] = str(fargs.get("cwd") or HOME)
+
+    prev_emit = ctx.get("_emit")
+    if callable(emit):
+        ctx["_emit"] = emit
+
+    # Actualise la table des agents si absente ou si l'agent demandé n'y figure pas encore
+    if "agents_by_id" not in ctx or (
+        name in ("agent_close", "agent_stop", "agent_focus", "agent_send", "agent_detail", "agent_set_model")
+        and fargs.get("agent_id")
+        and str(fargs.get("agent_id")) not in (ctx.get("agents_by_id") or {})
+    ):
+        try:
+            snap = snapshot({})
+            ctx["agents_by_id"] = {a["id"]: a for a in snap.get("agents") or []}
+        except Exception:  # noqa: BLE001
+            ctx.setdefault("agents_by_id", {})
+
+    ctx["pending_images"] = []
+    ctx["last_badge_meta"] = None
+    defer_restore = bool(ctx.get("defer_overlay_restore", False))
+
+    try:
+        ok, out, btype, blabel = _execute_commander_call(name, fargs, ctx)
+    except SystemExit:
+        ok, out, btype, blabel = False, f"Échec {name}", name, f"Échec {name}"
+    except Exception as exc:  # noqa: BLE001
+        ok, out, btype, blabel = False, clip(str(exc), 240), name, f"Erreur {name}"
+    finally:
+        if not defer_restore:
+            _restore_agentos_overlay(ctx)
+        if callable(emit):
+            if prev_emit is None:
+                ctx.pop("_emit", None)
+            else:
+                ctx["_emit"] = prev_emit
+
+    ms = round((time.monotonic() - t0) * 1000)
+    pending_imgs = ctx.pop("pending_images", []) or []
+    latest_img = pending_imgs[-1] if pending_imgs else None
+    image_b64 = latest_img.get("data") if isinstance(latest_img, dict) else None
+    mime = latest_img.get("mimeType", "image/jpeg") if image_b64 else None
+
+    dyn_meta = ctx.pop("last_badge_meta", None) or {}
+    badge_meta = {
+        **_extract_badge_meta(name, fargs),
+        **{k: v for k, v in dyn_meta.items() if k in ("agent_id", "kind", "cwd") and v},
+    }
+
+    return {
+        "ok": bool(ok),
+        "result": out,
+        "summary": clip(blabel or str(out or ""), 220),
+        "label": blabel,
+        "badge_type": btype,
+        "badge": badge_meta,
+        "image_b64": image_b64,
+        "mime": mime,
+        "ms": ms,
+    }
+
+
+def append_voice_turn(role, text, tools=None):
+    """Ajoute atomiquement un tour vocal (`source: 'voice'`) à l'historique partagé de Katana."""
+    txt = str(text or "").strip()
+    clean_tools = []
+    if isinstance(tools, list):
+        for item in tools[:16]:
+            if isinstance(item, dict):
+                entry_t = {
+                    "type": str(item.get("type") or item.get("badge_type") or item.get("name") or "tool"),
+                    "ok": bool(item.get("ok", True)),
+                    "label": clip(item.get("label") or item.get("summary") or item.get("name") or "Action", 120),
+                }
+                for opt_k in ("name", "ms", "summary", "agent_id", "kind", "cwd"):
+                    if item.get(opt_k) not in (None, ""):
+                        entry_t[opt_k] = item[opt_k]
+                clean_tools.append(entry_t)
+            elif isinstance(item, str) and item.strip():
+                clean_tools.append({"type": "tool", "ok": True, "label": clip(item.strip(), 120)})
+    if not txt and not clean_tools:
+        return None
+    norm_role = "user" if str(role or "").strip().lower() == "user" else "ai"
+    entry = {
+        "role": norm_role,
+        "text": txt,
+        "executed": clean_tools,
+        "source": "voice",
+        "ts": int(time.time() * 1000),
+    }
+    _append_chat_turns([entry])
+    return entry
+
+
 LAYOUT_FILE = HOME / ".cache/ano-shell/agentos-layout.json"
 
 
 def load_canvas_layout():
-    try:
-        if LAYOUT_FILE.is_file():
-            data = json.loads(LAYOUT_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return {
-                    "offsets": data.get("offsets") if isinstance(data.get("offsets"), dict) else {},
-                    "panX": float(data.get("panX") or 0),
-                    "panY": float(data.get("panY") or 0),
-                    "zoom": max(0.6, min(1.4, float(data.get("zoom") or 1.0))),
-                }
-    except (OSError, ValueError, TypeError):
-        pass
+    with _file_lock(LAYOUT_FILE, exclusive=False):
+        try:
+            if LAYOUT_FILE.is_file():
+                data = json.loads(LAYOUT_FILE.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(data, dict):
+                    return {
+                        "offsets": data.get("offsets") if isinstance(data.get("offsets"), dict) else {},
+                        "panX": float(data.get("panX") or 0),
+                        "panY": float(data.get("panY") or 0),
+                        "zoom": max(0.6, min(1.4, float(data.get("zoom") or 1.0))),
+                    }
+        except (OSError, ValueError, TypeError):
+            pass
     return {"offsets": {}, "panX": 0.0, "panY": 0.0, "zoom": 1.0}
 
 
@@ -5633,20 +6897,24 @@ def save_canvas_layout(payload):
                 clean_offsets[str(k)] = {"dx": round(float(v.get("dx") or 0), 1), "dy": round(float(v.get("dy") or 0), 1)}
             except (ValueError, TypeError):
                 pass
+    try:
+        pan_x = round(float(payload.get("panX") or 0), 1)
+        pan_y = round(float(payload.get("panY") or 0), 1)
+        zoom = round(max(0.6, min(1.4, float(payload.get("zoom") or 1.0))), 2)
+    except (ValueError, TypeError):
+        pan_x, pan_y, zoom = 0.0, 0.0, 1.0
     out = {
         "offsets": clean_offsets,
-        "panX": round(float(payload.get("panX") or 0), 1),
-        "panY": round(float(payload.get("panY") or 0), 1),
-        "zoom": round(max(0.6, min(1.4, float(payload.get("zoom") or 1.0))), 2),
+        "panX": pan_x,
+        "panY": pan_y,
+        "zoom": zoom,
     }
-    try:
-        LAYOUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = LAYOUT_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(LAYOUT_FILE)
-        return {"ok": True}
-    except OSError as exc:
-        return {"ok": False, "detail": str(exc)}
+    with _file_lock(LAYOUT_FILE, exclusive=True):
+        try:
+            _atomic_write_text(LAYOUT_FILE, json.dumps(out, ensure_ascii=False))
+            return {"ok": True}
+        except OSError as exc:
+            return {"ok": False, "detail": str(exc)}
 
 
 def create_agent_worktree(cwd, kind, suffix=""):
@@ -5873,35 +7141,53 @@ def list_projects():
     # 2. Projets OpenCode
     ocdb = HOME / ".local/share/opencode/opencode.db"
     if ocdb.is_file():
+        con = None
         try:
             con = sqlite3.connect(f"file:{ocdb}?mode=ro", uri=True, timeout=0.3)
             for (d,) in con.execute("SELECT DISTINCT directory FROM session_v2 WHERE directory IS NOT NULL ORDER BY time_updated DESC LIMIT 10"):
                 add(d, "opencode")
-            con.close()
         except sqlite3.Error:
             pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
 
     # 3. Projets Antigravity
     agdb = HOME / ".gemini/antigravity/conversation_summaries.db"
     if agdb.is_file():
+        con = None
         try:
             con = sqlite3.connect(f"file:{agdb}?mode=ro", uri=True, timeout=0.3)
             for (u,) in con.execute("SELECT workspace_uris FROM conversation_summaries WHERE workspace_uris != '' ORDER BY last_modified_time DESC LIMIT 15"):
                 add(ag_decode_workspace(u), "antigravity")
-            con.close()
         except sqlite3.Error:
             pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
 
     # 4. Projets Copilot
     copdb = HOME / ".copilot/session-store.db"
     if copdb.is_file():
+        con = None
         try:
             con = sqlite3.connect(f"file:{copdb}?mode=ro", uri=True, timeout=0.3)
             for (d,) in con.execute("SELECT DISTINCT cwd FROM sessions WHERE cwd IS NOT NULL ORDER BY updated_at DESC LIMIT 10"):
                 add(d, "copilot")
-            con.close()
         except sqlite3.Error:
             pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
 
     # 5. Dossiers de développement courants
     for base in (HOME / "development", HOME / "OUTILS", HOME / "Documents/MES_PROJETS", HOME / "Documents/MES_PROJETS/FLUTTER PROJETS", HOME / "Documents/MES_PROJETS/MES_APPLIS"):
@@ -6232,6 +7518,7 @@ def agent_detail(agent_id, kind="", cwd="", pid=0):
     elif target and kind == "opencode":
         ocdb = HOME / ".local/share/opencode/opencode.db"
         if ocdb.is_file():
+            con = None
             try:
                 con = sqlite3.connect(f"file:{ocdb}?mode=ro", uri=True, timeout=0.4)
                 prefix = agent_id.split(":", 1)[-1]
@@ -6250,9 +7537,14 @@ def agent_detail(agent_id, kind="", cwd="", pid=0):
                             events.append(_make_event("reply", pd["text"], 160))
                         elif ptype == "reasoning" and (pd.get("text") or "").strip():
                             events.append(_make_event("focus", pd["text"], 110))
-                con.close()
             except sqlite3.Error:
                 pass
+            finally:
+                if con is not None:
+                    try:
+                        con.close()
+                    except sqlite3.Error:
+                        pass
 
     git_entries = git_status_entries(cwd)
     return {

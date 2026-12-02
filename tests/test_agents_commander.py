@@ -65,6 +65,12 @@ def test_native_tool_declarations_valid_for_gemini():
         "pc_act",
         "pc_wait",
         "agy_subagent",
+        "parallel_subagents",
+        "project_search",
+        "read_file_snippet",
+        "git_inspect",
+        "swarm_dispatch",
+        "broadcast_agents",
         "run_shell",
         "agent_dispatch",
         "agent_set_model",
@@ -565,3 +571,383 @@ def test_pc_act_stops_before_blind_second_click_and_hover_captures(monkeypatch):
     assert ok_h is True and "Survol (hover)" in out_h and "capture OK" in out_h
     assert hover_ops[0][0] == "move"
     assert ("yd", ("mousemove", "--", "1", "0")) in hover_ops
+
+
+def test_project_search_rg_and_python_fallback(tmp_path, monkeypatch):
+    mod = _load_agents()
+    (tmp_path / "app.py").write_text("def katana_boost():\n    return 'turbo'\n", encoding="utf-8")
+    (tmp_path / "notes.md").write_text("Katana_boost doc\n", encoding="utf-8")
+    (tmp_path / "bin.dat").write_bytes(b"\x00\x01katana_boost\x00")
+    sub = tmp_path / "node_modules"
+    sub.mkdir()
+    (sub / "ignored.js").write_text("katana_boost\n", encoding="utf-8")
+
+    # Avec rg (ou repli auto)
+    ok_rg, out_rg = mod.tool_project_search("katana_boost", cwd=str(tmp_path), glob="*.py", max_results=10)
+    assert ok_rg is True
+    assert "app.py:1:" in out_rg
+    assert "notes.md" not in out_rg
+
+    # Force le repli Python pur (sans rg)
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+    ok_py, out_py = mod.tool_project_search("katana_boost", cwd=str(tmp_path), max_results=10)
+    assert ok_py is True
+    assert "app.py:1:" in out_py
+    assert "notes.md:1:" in out_py
+    assert "bin.dat" not in out_py
+    assert "ignored.js" not in out_py
+
+    # Regex invalide -> repli littéral sans erreur
+    ok_lit, out_lit = mod.tool_project_search("katana_boost(", cwd=str(tmp_path))
+    assert ok_lit is True and "app.py:1:" in out_lit
+
+
+def test_read_file_snippet_and_security_guards(tmp_path):
+    mod = _load_agents()
+    f = tmp_path / "sample.py"
+    f.write_text("\n".join(f"ligne {i}" for i in range(1, 21)) + "\n", encoding="utf-8")
+    (tmp_path / "raw.bin").write_bytes(b"\x00\xff\x00hello")
+
+    ok, out = mod.tool_read_file_snippet("sample.py", start_line=5, end_line=8, cwd=str(tmp_path))
+    assert ok is True
+    assert "lignes 5-8 / 20" in out
+    assert "   5 | ligne 5" in out
+    assert "   8 | ligne 8" in out
+    assert "ligne 9" not in out
+
+    # Garde-fou traversal hors cwd
+    ok_esc, msg_esc = mod.tool_read_file_snippet("../etc/passwd", cwd=str(tmp_path))
+    assert ok_esc is False and "refusé" in msg_esc.lower()
+
+    # Fichier sensible absolu bloqué
+    ok_sec, _ = mod.tool_read_file_snippet("/etc/shadow", cwd=str(tmp_path))
+    assert ok_sec is False
+
+    # Fichier binaire refusé proprement
+    ok_bin, msg_bin = mod.tool_read_file_snippet("raw.bin", cwd=str(tmp_path))
+    assert ok_bin is False and "binaire" in msg_bin.lower()
+
+
+def test_git_inspect_status_diff_log_branches(tmp_path):
+    import subprocess
+
+    mod = _load_agents()
+    repo = tmp_path / "repo_inspect"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    f = repo / "main.py"
+    f.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "main.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "commit initial"], check=True)
+    f.write_text("x = 99\n", encoding="utf-8")
+
+    ok_st, out_st = mod.tool_git_inspect(cwd=str(repo), action="status")
+    assert ok_st is True and "main.py" in out_st
+
+    ok_df, out_df = mod.tool_git_inspect(cwd=str(repo), action="diff", target="main.py")
+    assert ok_df is True and "x = 99" in out_df
+
+    ok_lg, out_lg = mod.tool_git_inspect(cwd=str(repo), action="log", target="5")
+    assert ok_lg is True and "commit initial" in out_lg
+
+    ok_br, out_br = mod.tool_git_inspect(cwd=str(repo), action="branches")
+    assert ok_br is True and "*" in out_br
+
+    # Dossier hors git -> erreur propre
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    ok_ng, _ = mod.tool_git_inspect(cwd=str(non_git), action="status")
+    assert ok_ng is False
+
+
+def test_parallel_subagents_runs_concurrently_and_aggregates(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    mod = _load_agents()
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def _fake_agy(task="", cwd="", model="", effort="", mode="auto", conversation_id="", timeout_s=180, ctx_state=None):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.08)
+        with lock:
+            active -= 1
+        if "fail" in task:
+            return False, "Erreur simulée", {"conversation_id": "", "model": "Flash"}
+        return True, f"Résultat {task}", {"conversation_id": f"conv-{task[:4]}", "model": "Hydrogen"}
+
+    monkeypatch.setattr(mod, "tool_agy_subagent", _fake_agy)
+    emitted = []
+    ok, out, meta = mod.tool_parallel_subagents(
+        tasks=[
+            {"role": "Sécurité", "task": "audit-1"},
+            {"role": "Perf", "task": "fail-2"},
+            {"role": "Tests", "task": "audit-3"},
+        ],
+        cwd=str(tmp_path),
+        ctx_state={"_emit": emitted.append},
+    )
+    assert ok is True
+    assert max_active >= 2, "Les sous-agents doivent tourner réellement en parallèle"
+    assert meta["count"] == 3 and meta["succeeded"] == 2
+    assert "2/3 réussi(s)" in out
+    assert out.index("### Sécurité") < out.index("### Perf") < out.index("### Tests")
+    assert any(e.get("type") == "plan" for e in emitted)
+    assert any(e.get("type") == "progress" for e in emitted)
+
+
+def test_parallel_tool_batch_preserves_gui_order_and_parallelizes_reads(monkeypatch):
+    import threading
+    import time
+
+    mod = _load_agents()
+
+    # Classification parallèle vs séquentiel
+    assert mod._is_parallel_safe_tool("project_search", {"query": "x"}) is True
+    assert mod._is_parallel_safe_tool("read_file_snippet", {"path": "a.py"}) is True
+    assert mod._is_parallel_safe_tool("git_inspect", {"action": "status"}) is True
+    assert mod._is_parallel_safe_tool("hypr_workspace", {"action": "list"}) is True
+    assert mod._is_parallel_safe_tool("hypr_workspace", {"action": "switch", "workspace": "2"}) is False
+    assert mod._is_parallel_safe_tool("pc_screenshot", {}) is False
+    assert mod._is_parallel_safe_tool("pc_mouse", {"action": "click"}) is False
+
+    order = []
+    active_reads = 0
+    max_reads = 0
+    lock = threading.Lock()
+
+    def _fake_exec(fname, args, _ctx):
+        nonlocal active_reads, max_reads
+        if fname in ("project_search", "git_inspect"):
+            with lock:
+                active_reads += 1
+                max_reads = max(max_reads, active_reads)
+            time.sleep(0.08)
+            with lock:
+                active_reads -= 1
+                order.append(fname)
+            return True, f"ok-{fname}", fname, f"Label {fname}"
+        order.append(fname)
+        return True, f"gui-{fname}", fname, f"GUI {fname}"
+
+    monkeypatch.setattr(mod, "_execute_commander_call", _fake_exec)
+    emitted = []
+    ctx = {"agents_by_id": {}, "default_cwd": "/tmp", "stream": True, "_emit": emitted.append}
+    fcalls = [
+        {"name": "project_search", "args": {"query": "abc"}},
+        {"name": "git_inspect", "args": {"action": "status"}},
+        {"name": "pc_screenshot", "args": {}},
+        {"name": "pc_mouse", "args": {"action": "click", "x": 100, "y": 100}},
+    ]
+    res = mod._execute_tool_batch(fcalls, ctx, stream=True)
+    assert [r["name"] for r in res] == ["project_search", "git_inspect", "pc_screenshot", "pc_mouse"]
+    assert max_reads == 2, "Les outils non-GUI consécutifs doivent s'exécuter en parallèle"
+    # Les deux actions GUI doivent arriver APRÈS les lectures et strictement dans l'ordre
+    assert order[-2:] == ["pc_screenshot", "pc_mouse"]
+    assert any(e.get("type") == "plan" for e in emitted)
+    assert any(e.get("type") == "progress" for e in emitted)
+    tool_ends = [e for e in emitted if e.get("type") == "tool_end"]
+    assert len(tool_ends) == 4
+    assert all(isinstance(e["ms"], int) and e["ok"] is True for e in tool_ends)
+
+
+def test_atomic_history_and_layout_concurrent_writes(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    mod = _load_agents()
+    monkeypatch.setattr(mod, "CHAT_HISTORY", tmp_path / "chat.json")
+    monkeypatch.setattr(mod, "LAYOUT_FILE", tmp_path / "layout.json")
+
+    def _write_voice(i):
+        mod.append_voice_turn("user" if i % 2 == 0 else "assistant", f"Tour vocal {i}", tools=[{"name": "git_inspect", "ok": True, "label": "Git"}])
+
+    def _write_layout(i):
+        mod.save_canvas_layout({"offsets": {f"a{i}": {"dx": i, "dy": -i}}, "panX": i, "panY": 0, "zoom": 1.0})
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_write_voice, i) for i in range(12)]
+        futs.extend(pool.submit(_write_layout, i) for i in range(8))
+        for fut in futs:
+            fut.result()
+
+    hist = mod.load_chat_history()
+    assert len(hist) == 12
+    assert all(t.get("source") == "voice" for t in hist)
+    assert {t["text"] for t in hist} == {f"Tour vocal {i}" for i in range(12)}
+    assert any(t["role"] == "ai" and t["executed"] for t in hist)
+
+    lay = mod.load_canvas_layout()
+    assert isinstance(lay["offsets"], dict) and 0.6 <= lay["zoom"] <= 1.4
+
+
+def test_call_gemini_tools_retry_backoff_and_fallback(monkeypatch):
+    import http.client
+    import json
+
+    mod = _load_agents()
+    sleeps = []
+    monkeypatch.setattr(mod.time, "sleep", lambda s: sleeps.append(s))
+
+    # Scénario : modèle 1 renvoie 503 puis 503 (backoff), modèle 2 renvoie 200
+    calls = []
+
+    class _FakeResp:
+        def __init__(self, status, payload):
+            self.status = status
+            self.reason = "ERR" if status != 200 else "OK"
+            self._payload = payload
+
+        def read(self):
+            return self._payload
+
+        def getheader(self, _name):
+            return None
+
+    class _FakeConn:
+        def __init__(self, *_a, **_kw):
+            self.timeout = 18
+            self._last_path = ""
+
+        def request(self, _method, path, body=None, headers=None):
+            self._last_path = path
+            calls.append(path)
+
+        def getresponse(self):
+            if "gemini-3-flash-preview" in self._last_path:
+                return _FakeResp(503, b"overloaded")
+            ok_body = json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": "OK fallback"}]}}]}).encode("utf-8")
+            return _FakeResp(200, ok_body)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeConn)
+    ctx = {"preferred_model": None, "_http_conn": None}
+    content, err = mod.call_gemini_tools("fake-key", "sys", [{"role": "user", "parts": [{"text": "hi"}]}], [], ctx_state=ctx)
+    assert err is None
+    assert content["parts"][0]["text"] == "OK fallback"
+    assert ctx["preferred_model"] == "gemini-2.5-flash-lite"
+    assert len(sleeps) >= 1, "Un backoff doit être appliqué sur HTTP 503"
+    assert sum("gemini-3-flash-preview" in c for c in calls) == 2
+
+    # Scénario 401 -> arrêt immédiat sans tenter tous les modèles
+    calls.clear()
+
+    class _AuthFailConn(_FakeConn):
+        def getresponse(self):
+            return _FakeResp(401, b"invalid key")
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _AuthFailConn)
+    content2, err2 = mod.call_gemini_tools("bad-key", "sys", [], [], ctx_state=None)
+    assert content2 is None and "401" in err2
+    assert len(calls) == 1
+
+
+def test_voice_bridge_exports_and_pc_screenshot_overlay(tmp_path, monkeypatch):
+    import subprocess
+
+    mod = _load_agents()
+    repo = tmp_path / "voice_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    (repo / "hello.py").write_text("GREETING = 'bonjour'\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "hello.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    monkeypatch.setattr(mod, "snapshot", lambda _s: {"agents": [], "perms": []})
+    monkeypatch.setattr(mod, "_hypr_json", lambda _c: {"id": 2})
+
+    # 1. get_voice_tool_bundle
+    bundle = mod.get_voice_tool_bundle(cwd=str(repo))
+    assert "declarations" in bundle and "system_context" in bundle
+    decl_names = {d["name"] for d in bundle["declarations"]}
+    for needed in ("pc_screenshot", "agy_subagent", "parallel_subagents", "project_search", "read_file_snippet", "git_inspect", "swarm_dispatch", "broadcast_agents"):
+        assert needed in decl_names
+    for d in bundle["declarations"]:
+        if "parameters" in d:
+            _check_gemini_schema(d["parameters"])
+    assert "voice_repo" in bundle["system_context"]
+
+    # 2. friendly_tool_label & extract_badge_meta publics
+    assert "Recherche projet" in mod.friendly_tool_label("project_search", {"query": "GREETING"})
+    assert mod.extract_badge_meta("git_inspect", {"cwd": str(repo)}) == {"cwd": str(repo)}
+
+    # 3. execute_voice_tool sur outils code + pc_screenshot (image_b64 + hide/restore overlay + emit)
+    r_search = mod.execute_voice_tool("project_search", {"query": "GREETING", "cwd": str(repo)})
+    assert r_search["ok"] is True
+    assert "hello.py:1:" in r_search["result"]
+    assert r_search["image_b64"] is None and r_search["mime"] is None
+    assert isinstance(r_search["ms"], int) and r_search["summary"]
+
+    overlay_events = []
+
+    def _fake_shot(grid=True, region="", wait_ms=0, ctx_state=None):
+        ctx_state["overlay_hidden"] = True
+        ctx_state.setdefault("pending_images", []).append({"mimeType": "image/jpeg", "data": "QUJDRA=="})
+        mod._emit_ctx(ctx_state, {"event": "overlay_hide"})
+        return True, "Capture OK"
+
+    def _fake_restore(ctx_state):
+        if ctx_state.get("overlay_hidden"):
+            mod._emit_ctx(ctx_state, {"event": "overlay_show"})
+            ctx_state["overlay_hidden"] = False
+
+    monkeypatch.setattr(mod, "tool_pc_screenshot", _fake_shot)
+    monkeypatch.setattr(mod, "_restore_agentos_overlay", _fake_restore)
+    r_shot = mod.execute_voice_tool("pc_screenshot", {"grid": True}, emit=overlay_events.append)
+    assert r_shot["ok"] is True
+    assert r_shot["image_b64"] == "QUJDRA=="
+    assert r_shot["mime"] == "image/jpeg"
+    assert [e["event"] for e in overlay_events] == ["overlay_hide", "overlay_show"]
+
+
+def test_commander_stream_end_to_end_new_events(tmp_path, monkeypatch, capsys):
+    import json
+
+    mod = _load_agents()
+    monkeypatch.setattr(mod, "CHAT_HISTORY", tmp_path / "chat.json")
+    monkeypatch.setattr(mod, "load_gemini_key", lambda: "fake-key")
+    monkeypatch.setattr(mod, "snapshot", lambda _s: {"agents": [], "perms": []})
+    monkeypatch.setattr(mod, "list_projects", list)
+    monkeypatch.setattr(mod, "_hypr_json", lambda _c: {})
+    (tmp_path / "demo.txt").write_text("katana ok\n", encoding="utf-8")
+
+    turns = iter([
+        (
+            {
+                "role": "model",
+                "parts": [
+                    {"functionCall": {"name": "read_file_snippet", "args": {"path": "demo.txt", "cwd": str(tmp_path)}}},
+                ],
+            },
+            None,
+        ),
+        (
+            {"role": "model", "parts": [{"text": "Fichier lu : katana ok."}]},
+            None,
+        ),
+    ])
+    monkeypatch.setattr(mod, "call_gemini_tools", lambda *_a, **_kw: next(turns))
+
+    res = mod.commander("Lis demo.txt", default_cwd=str(tmp_path), stream=True)
+    assert res["ok"] is True and "katana ok" in res["reply"]
+    events = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines() if line.strip()]
+    ev_names = [e.get("event") for e in events]
+    assert "plan" in ev_names
+    assert "progress" in ev_names
+    assert "tool_start" in ev_names
+    assert "tool_done" in ev_names
+    assert "tool_end" in ev_names
+    assert ev_names[-1] == "done"
+    hist = mod.load_chat_history()
+    assert len(hist) == 2 and hist[0]["source"] == "text"
+

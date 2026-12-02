@@ -611,6 +611,8 @@ Item {
             return FocusMode.info.tint;
         if (Notifs.dnd)
             return "#bf5af2";
+        if (Agents.voiceActive)
+            return Agents.voicePhaseColour(Agents.voicePhase);
         if (Agents.busy)
             return Agents.waiting > 0 ? "#ff9f0a" : Agents.kindColour(Agents.lead?.kind ?? "");
         return accent;
@@ -1553,7 +1555,7 @@ Item {
     }
 
     // Activités en cours affichables en compact ; celle qu'on a regardée en dernier passe devant
-    readonly property list<string> allActs: [...(inCall ? ["call"] : []), ...(transfer ? ["transfer"] : []), ...(Recorder.running ? ["record"] : []), ...(clockKind !== "" ? ["clockMini"] : []), ...(Agents.busy ? ["agentsMini"] : []), ...(hasMedia && playing ? ["media"] : [])]
+    readonly property list<string> allActs: [...(inCall ? ["call"] : []), ...(Agents.voiceActive ? ["katanaVoice"] : []), ...(transfer ? ["transfer"] : []), ...(Recorder.running ? ["record"] : []), ...(clockKind !== "" ? ["clockMini"] : []), ...(Agents.busy ? ["agentsMini"] : []), ...(hasMedia && playing ? ["media"] : [])]
     // Agents et musique ne prennent l'île repliée que si c'est leur page qu'on regardait ;
     // sinon l'île revient au repos (heure, date…) avec juste une petite icône à droite
     readonly property list<string> compactActs: allActs.filter(a => (a !== "agentsMini" || pageName === "agents") && (a !== "media" || pageName === "player"))
@@ -1563,15 +1565,15 @@ Item {
     }
     // Les autres activités, en petites icônes au bord de l'île compacte (+ caféine)
     readonly property list<string> otherActs: [...allActs.filter(a => a !== mode), ...(IdleInhibitor.enabled ? ["caffeine"] : [])]
-    readonly property bool compactActive: mode === "call" || mode === "transfer" || mode === "record" || mode === "clockMini" || mode === "agentsMini" || mode === "media"
+    readonly property bool compactActive: mode === "call" || mode === "katanaVoice" || mode === "transfer" || mode === "record" || mode === "clockMini" || mode === "agentsMini" || mode === "media"
     readonly property real actsInset: compactActive && otherActs.length > 0 ? otherActs.length * 18 + 12 : 0
 
     function actIcon(a: string): string {
-        return ({ call: callMuted ? "mic_off" : "call", transfer: transfer?.kind === "copy" ? "content_copy" : transfer?.kind === "upload" ? "cloud_upload" : "download", record: "radio_button_checked", clockMini: "timer", agentsMini: "smart_toy", media: "music_note", caffeine: "coffee" })[a] ?? "";
+        return ({ call: callMuted ? "mic_off" : "call", katanaVoice: Agents.voicePhase === "speaking" ? "graphic_eq" : (Agents.voiceMicOn ? "mic" : "mic_off"), transfer: transfer?.kind === "copy" ? "content_copy" : transfer?.kind === "upload" ? "cloud_upload" : "download", record: "radio_button_checked", clockMini: "timer", agentsMini: "smart_toy", media: "music_note", caffeine: "coffee" })[a] ?? "";
     }
 
     function actColour(a: string): color {
-        return ({ call: callMuted ? "#ff453a" : root.green, transfer: "#0a84ff", record: "#ff453a", clockMini: "#ff9f0a", agentsMini: Agents.waiting > 0 ? "#ff9f0a" : Agents.kindColour(Agents.lead?.kind ?? ""), media: root.accent, caffeine: root.fg })[a] ?? root.fg;
+        return ({ call: callMuted ? "#ff453a" : root.green, katanaVoice: Agents.voicePhaseColour(Agents.voicePhase), transfer: "#0a84ff", record: "#ff453a", clockMini: "#ff9f0a", agentsMini: Agents.waiting > 0 ? "#ff9f0a" : Agents.kindColour(Agents.lead?.kind ?? ""), media: root.accent, caffeine: root.fg })[a] ?? root.fg;
     }
 
     readonly property bool notifHasActions: (notif?.actions?.length ?? 0) > 0
@@ -1614,6 +1616,8 @@ Item {
             return Qt.size((clockLabel ? 290 : 230) + actsInset, 40);
         case "agentsMini":
             return Qt.size(364 + actsInset, 40);
+        case "katanaVoice":
+            return Qt.size(348 + actsInset, 40);
         case "agents": {
             const list = Agents.filteredShown;
             const hasFilters = Agents.presentKinds.length > 1 || Agents.shown.length > 2;
@@ -2996,6 +3000,12 @@ print(json.dumps({"freq": sum(freqs)//len(freqs) if freqs else 0, "fan": fan, "l
                 root.togglePause();
             } else if (root.mode === "agentsMini") {
                 Agents.focus(Agents.lead);
+            } else if (root.mode === "katanaVoice") {
+                if (button === Qt.MiddleButton) {
+                    Agents.interruptVoice();
+                } else if (root.screenState) {
+                    root.screenState.agentos = true;
+                }
             } else if (root.mode === "agentDone") {
                 Agents.focus(root.agentDone);
                 root.dismissCurrent();
@@ -6929,6 +6939,165 @@ print(json.dumps({"freq": sum(freqs)//len(freqs) if freqs else 0, "fan": fan, "l
                 font.weight: Font.Bold
                 font.features: {
                     "tnum": 1
+                }
+            }
+        }
+
+        // ── Katana Voice Live (compact) : onde réactive, phase en direct, clic = rouvrir Agent OS ou couper la parole ──
+        Face {
+            id: katanaVoiceFace
+
+            active: root.mode === "katanaVoice"
+            inset: root.actsInset
+
+            readonly property color tint: Agents.voicePhaseColour(Agents.voicePhase)
+            readonly property real level: Agents.voicePhase === "speaking" ? Agents.voiceOutputLevel : Agents.voiceInputLevel
+            readonly property bool canInterrupt: Agents.voicePhase === "speaking" || Agents.voicePhase === "tool"
+
+            // Pastille orbe + onde réactive compacte
+            Item {
+                id: kvOrb
+
+                anchors.left: parent.left
+                anchors.leftMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                width: 24
+                height: 24
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 18 + katanaVoiceFace.level * 10
+                    height: width
+                    radius: width / 2
+                    color: Qt.alpha(katanaVoiceFace.tint, 0.3)
+                }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 18
+                    height: 18
+                    radius: 9
+                    color: Qt.alpha(katanaVoiceFace.tint, 0.9)
+
+                    MaterialIcon {
+                        anchors.centerIn: parent
+                        text: Agents.voicePhase === "speaking" ? "graphic_eq" : (Agents.voicePhase === "tool" ? "build" : (Agents.voiceMicOn ? "mic" : "mic_off"))
+                        color: "#ffffff"
+                        fontStyle: Tokens.font.icon.size(11).build()
+                        fill: 1
+                    }
+                }
+            }
+
+            Rectangle {
+                id: kvPill
+
+                anchors.left: kvOrb.right
+                anchors.leftMargin: 7
+                anchors.verticalCenter: parent.verticalCenter
+                width: kvPillTxt.implicitWidth + 10
+                height: 16
+                radius: 8
+                color: Qt.alpha(katanaVoiceFace.tint, 0.2)
+                border.width: 0.5
+                border.color: Qt.alpha(katanaVoiceFace.tint, 0.45)
+
+                StyledText {
+                    id: kvPillTxt
+
+                    anchors.centerIn: parent
+                    text: "KATANA LIVE"
+                    color: katanaVoiceFace.tint
+                    font.pointSize: 6.1
+                    font.weight: Font.Black
+                    font.letterSpacing: 0.45
+                }
+            }
+
+            StyledText {
+                anchors.left: kvPill.right
+                anchors.leftMargin: 7
+                anchors.right: kvRightRow.left
+                anchors.rightMargin: 8
+                anchors.verticalCenter: parent.verticalCenter
+                elide: Text.ElideRight
+                text: Agents.voiceError
+                    ? Agents.voiceError
+                    : (Agents.voicePartialAssistant || Agents.voicePartialUser || Agents.voicePhaseLabel(Agents.voicePhase))
+                color: Agents.voiceError ? root.red : root.fg
+                font.pointSize: 8.7
+                font.weight: Font.Medium
+            }
+
+            Row {
+                id: kvRightRow
+
+                anchors.right: parent.right
+                anchors.rightMargin: 12
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 5
+
+                // Couper la parole directement depuis l'île
+                Rectangle {
+                    visible: katanaVoiceFace.canInterrupt
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 22
+                    height: 22
+                    radius: 11
+                    color: Qt.alpha("#ff9f0a", kvStopArea.containsMouse ? 0.36 : 0.2)
+                    border.width: 0.5
+                    border.color: Qt.alpha("#ff9f0a", 0.6)
+
+                    MaterialIcon {
+                        anchors.centerIn: parent
+                        text: "stop"
+                        color: "#ff9f0a"
+                        fontStyle: Tokens.font.icon.size(13).build()
+                        fill: 1
+                    }
+
+                    MouseArea {
+                        id: kvStopArea
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: mouse => {
+                            mouse.accepted = true;
+                            Agents.interruptVoice();
+                        }
+                    }
+                }
+
+                // Micro rapide / phase
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 22
+                    height: 22
+                    radius: 11
+                    color: Qt.alpha(katanaVoiceFace.tint, kvMicArea.containsMouse ? 0.34 : 0.18)
+                    border.width: 0.5
+                    border.color: Qt.alpha(katanaVoiceFace.tint, 0.55)
+
+                    MaterialIcon {
+                        anchors.centerIn: parent
+                        text: Agents.voiceMicOn ? "mic" : "mic_off"
+                        color: katanaVoiceFace.tint
+                        fontStyle: Tokens.font.icon.size(12).build()
+                        fill: 1
+                    }
+
+                    MouseArea {
+                        id: kvMicArea
+
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: mouse => {
+                            mouse.accepted = true;
+                            Agents.toggleVoiceMic();
+                        }
+                    }
                 }
             }
         }

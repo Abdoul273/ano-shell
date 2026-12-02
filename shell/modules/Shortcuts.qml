@@ -177,6 +177,25 @@ Scope {
     // qmllint disable unresolved-type
     CustomShortcut {
         // qmllint enable unresolved-type
+        name: "agentosVoice"
+        description: I18n.tr("Katana Live (voix temps réel) dans Agent OS")
+        onPressed: {
+            if (root.hasFullscreen)
+                return;
+            const screenState = ShellState.forActive();
+            if (Agents.voiceActive) {
+                Agents.closeVoice();
+            } else {
+                if (screenState && !screenState.agentos)
+                    root.toggleDrop("agentos");
+                Agents.openVoice("");
+            }
+        }
+    }
+
+    // qmllint disable unresolved-type
+    CustomShortcut {
+        // qmllint enable unresolved-type
         name: "display"
         description: I18n.tr("Ouvrir/Fermer la projection (choix de l'écran)")
         onPressed: root.toggleDrop("display")
@@ -389,8 +408,56 @@ Scope {
             if (screenState)
                 screenState.agentos = false;
         }
+        function toggleVoice(): void {
+            if (Agents.voiceActive) {
+                Agents.closeVoice();
+            } else {
+                open();
+                Agents.openVoice("");
+            }
+        }
+        function openVoice(): void {
+            open();
+            Agents.openVoice("");
+        }
+        function closeVoice(): void {
+            Agents.closeVoice();
+        }
+        function interruptVoice(): void {
+            Agents.interruptVoice();
+        }
 
         target: "agentos"
+    }
+
+    IpcHandler {
+        function toggle(): void {
+            if (Agents.voiceActive) {
+                Agents.closeVoice();
+            } else {
+                const screenState = ShellState.forActive();
+                if (screenState && !screenState.agentos)
+                    root.toggleDrop("agentos");
+                Agents.openVoice("");
+            }
+        }
+        function open(): void {
+            const screenState = ShellState.forActive();
+            if (screenState && !screenState.agentos)
+                root.toggleDrop("agentos");
+            Agents.openVoice("");
+        }
+        function close(): void {
+            Agents.closeVoice();
+        }
+        function toggleMic(): void {
+            Agents.toggleVoiceMic();
+        }
+        function interrupt(): void {
+            Agents.interruptVoice();
+        }
+
+        target: "agentosVoice"
     }
 
     IpcHandler {

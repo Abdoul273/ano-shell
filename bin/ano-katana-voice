@@ -1,0 +1,2068 @@
+#!/usr/bin/env python3
+"""Moteur vocal temps réel bidirectionnel de Katana AI (Agent OS / Ano Shell).
+
+    ano-katana-voice serve       démon persistant JSON-lines piloté par Agents.qml
+    ano-katana-voice --status    état JSON de la configuration et du pont Katana
+    ano-katana-voice --voices    liste JSON des voix Gemini Live prises en charge
+    ano-katana-voice --self-test auto-vérification hors-ligne (pont, schémas, RMS, états)
+
+Protocole IPC JSON-lines (stdin -> moteur) :
+    {"open": true, "cwd": "...", "mode": "handsfree"|"ptt", "voice": "Charon"}
+    {"close": true}
+    {"mic": true | false | "toggle"}
+    {"interrupt": true}
+    {"text": "..."}
+    {"reset": true}
+    {"cwd": "..."}
+    {"mode": "handsfree" | "ptt"}
+    {"voice": "Charon" | "Fenrir" | "Kore" | "Aoede" | "Puck" | "Orus"}
+    {"screen_context": true | false}
+    {"status": true}
+
+Protocole IPC JSON-lines (moteur -> stdout) :
+    {"type": "state", "open": bool, "phase": str, "mic": bool, "mode": str,
+     "voice": str, "model": str, "connected": bool, "error": str}
+    {"type": "level", "input": float, "output": float}
+    {"type": "transcript", "role": "user"|"assistant", "text": str, "partial": bool, "turn_id": int}
+    {"type": "tool_start", "call_id": str, "name": str, "label": str, "badge": dict}
+    {"type": "tool_end", "call_id": str, "name": str, "ok": bool, "summary": str, "ms": int}
+    {"type": "plan", "steps": [{"title": str, "status": "pending"|"running"|"done"|"error"}]}
+    {"type": "history_sync", "role": "user"|"assistant", "text": str, "tools": list}
+    {"type": "error", "message": str, "recoverable": bool}
+"""
+
+from __future__ import annotations
+
+import array
+import asyncio
+import base64
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import io
+import json
+import math
+import operator
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+ANO_DIR = HOME / "OUTILS/ANO-GPT"
+ANO_KEYS_FILE = ANO_DIR / "config/api_keys.json"
+SIRI_CONFIG_FILE = HOME / ".config/ano-siri/config.json"
+VOICE_CONFIG_FILE = HOME / ".config/ano-katana-voice/config.json"
+SESSION_FILE = HOME / ".cache/ano-katana-voice/session.json"
+
+MIC_RATE = 16000
+OUT_RATE = 24000
+CHUNK_MS = 64
+MIC_CHUNK = MIC_RATE * 2 * CHUNK_MS // 1000  # 2048 octets (64 ms mono s16le)
+LEVEL_INTERVAL = 1.0 / 16.0  # ~16 Hz max pendant écoute ou parole
+HANDLE_TTL = 1200.0  # 20 minutes
+ECHO_TAIL_S = 0.28
+
+VALID_MODES = ("handsfree", "ptt")
+VALID_PHASES = ("idle", "connecting", "listening", "thinking", "tool", "speaking", "error")
+SUPPORTED_VOICES = ("Charon", "Fenrir", "Kore", "Aoede", "Puck", "Orus")
+VOICE_CATALOG = [
+    {"name": "Charon", "tone": "Posée, grave et précise (défaut Katana)"},
+    {"name": "Fenrir", "tone": "Dynamique, franche et énergique"},
+    {"name": "Kore", "tone": "Claire, vive et structurée"},
+    {"name": "Aoede", "tone": "Chaleureuse, fluide et naturelle"},
+    {"name": "Puck", "tone": "Alerte, rapide et expressive"},
+    {"name": "Orus", "tone": "Calme, ferme et assurée"},
+]
+DEFAULT_MODELS = (
+    "models/gemini-3.8-live",
+    "models/gemini-3.1-flash-live-preview",
+    "models/gemini-2.5-flash-native-audio-preview-12-2025",
+    "models/gemini-2.5-flash-native-audio-latest",
+)
+
+# Copie privée du vrai stdout : activée uniquement en mode `serve` pour ne pas casser
+# l'import dans pytest ou les sous-commandes CLI (--status, --voices, --self-test).
+OUT = sys.stdout
+_STDOUT_REDIRECTED = False
+
+
+def redirect_stdout_to_stderr() -> None:
+    """Redirige stdout (fd 1) vers stderr (fd 2) et isole le protocole JSON dans OUT."""
+    global OUT, _STDOUT_REDIRECTED
+    if _STDOUT_REDIRECTED:
+        return
+    try:
+        dup_fd = os.dup(1)
+        OUT = os.fdopen(dup_fd, "w", buffering=1, encoding="utf-8")
+        os.dup2(2, 1)
+        sys.stdout = sys.stderr
+        _STDOUT_REDIRECTED = True
+    except OSError:
+        OUT = sys.stdout
+
+
+def _log(msg: str) -> None:
+    print(f"[katana-voice] {msg}", file=sys.stderr, flush=True)
+
+
+def _clip(text: Any, limit: int = 240) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[: max(1, limit - 1)] + "…"
+
+
+def normalize_voice(voice: Any, default: str = "Charon") -> str:
+    """Normalise un nom de voix vers la casse canonique SUPPORTED_VOICES."""
+    raw = str(voice or "").strip()
+    if not raw:
+        return default
+    low = raw.lower()
+    for candidate in SUPPORTED_VOICES:
+        if candidate.lower() == low:
+            return candidate
+    return default
+
+
+def normalize_mode(mode: Any, default: str = "handsfree") -> str:
+    raw = str(mode or "").strip().lower()
+    return raw if raw in VALID_MODES else default
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _dedupe_models(models: list[Any]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in models:
+        m = str(item or "").strip()
+        if not m:
+            continue
+        if m not in seen:
+            seen.add(m)
+            out.append(m)
+    return out
+
+
+def load_config(
+    ano_keys_path: Path | None = None,
+    siri_cfg_path: Path | None = None,
+    voice_cfg_path: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Charge la configuration depuis ANO-GPT, ano-siri, ano-katana-voice et l'environnement."""
+    env_map = os.environ if env is None else env
+    ano = _read_json_dict(ano_keys_path or ANO_KEYS_FILE)
+    siri = _read_json_dict(siri_cfg_path or SIRI_CONFIG_FILE)
+    local = _read_json_dict(voice_cfg_path or VOICE_CONFIG_FILE)
+
+    ano_models = [
+        ano.get("live_model") or DEFAULT_MODELS[0],
+        ano.get("live_model_fallback") or DEFAULT_MODELS[1],
+        ano.get("live_model_emergency") or DEFAULT_MODELS[3],
+        *DEFAULT_MODELS,
+    ]
+    cfg: dict[str, Any] = {
+        "api_key": (
+            str(ano.get("gemini_live_api_key") or "").strip()
+            or str(ano.get("gemini_api_key") or "").strip()
+        ),
+        "models": _dedupe_models(ano_models),
+        "api_version": str(ano.get("gemini_live_api_version") or "v1alpha").strip() or "v1alpha",
+        "voice": normalize_voice(ano.get("live_voice"), default="Charon"),
+        "mode": "handsfree",
+        "language": str(ano.get("conversation_language") or "fr-FR").strip() or "fr-FR",
+        "city": str(ano.get("user_city") or "").strip(),
+        "screen_context": False,
+    }
+
+    for layer in (siri, local):
+        if layer.get("api_key"):
+            cfg["api_key"] = str(layer["api_key"]).strip()
+        if isinstance(layer.get("models"), list) and layer["models"]:
+            cfg["models"] = _dedupe_models([*layer["models"], *cfg["models"]])
+        if layer.get("api_version"):
+            cfg["api_version"] = str(layer["api_version"]).strip()
+        if layer.get("voice"):
+            cfg["voice"] = normalize_voice(layer["voice"], default=cfg["voice"])
+        if layer.get("mode"):
+            cfg["mode"] = normalize_mode(layer["mode"], default=cfg["mode"])
+        if layer.get("language"):
+            cfg["language"] = str(layer["language"]).strip()
+        if layer.get("city"):
+            cfg["city"] = str(layer["city"]).strip()
+        if "screen_context" in layer:
+            cfg["screen_context"] = bool(layer["screen_context"])
+
+    env_key = str(env_map.get("GEMINI_API_KEY") or "").strip()
+    if env_key:
+        cfg["api_key"] = env_key
+
+    if not cfg["models"]:
+        cfg["models"] = list(DEFAULT_MODELS)
+    return cfg
+
+
+# ── Audio RMS pur Python 3.14 (sans audioop ni numpy) ─────────────────────────
+
+
+def pcm16_rms(pcm: bytes | bytearray | memoryview) -> float:
+    """Calcule le RMS normalisé [0.0..1.0] d'un tampon PCM 16 bits signé little-endian."""
+    nbytes = len(pcm)
+    if nbytes < 2:
+        return 0.0
+    even = nbytes & ~1
+    samples = array.array("h")
+    samples.frombytes(memoryview(pcm)[:even])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    count = len(samples)
+    if count == 0:
+        return 0.0
+    # sum(map(mul, ...)) s'exécute en C pur : rapide et compatible Python 3.14+ sans audioop/numpy.
+    sum_sq = sum(map(operator.mul, samples, samples))
+    val = math.sqrt(sum_sq / count) / 32768.0
+    return max(0.0, min(1.0, val))
+
+
+def pcm16_level(pcm: bytes | bytearray | memoryview, gain: float = 8.0, gate: float = 0.008) -> float:
+    """Convertit un bloc PCM16 en niveau d'animation [0.0..1.0] avec noise gate léger."""
+    raw = pcm16_rms(pcm)
+    if raw < gate:
+        return 0.0
+    scaled = min(1.0, (raw - gate) * gain)
+    return round(max(0.0, scaled), 3)
+
+
+# ── Persistance de poignée de session (20 min) ────────────────────────────────
+
+
+class SessionStore:
+    """Persiste la poignée `session_resumption` de Gemini Live pendant HANDLE_TTL secondes."""
+
+    def __init__(self, path: Path = SESSION_FILE, ttl: float = HANDLE_TTL):
+        self.path = Path(path)
+        self.ttl = float(ttl)
+
+    def load(self, now: float | None = None) -> tuple[str | None, float]:
+        """Retourne (handle, saved_epoch) si valide et non expirée, sinon (None, 0.0)."""
+        cur = time.time() if now is None else now
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, 0.0
+        if not isinstance(data, dict):
+            return None, 0.0
+        handle = str(data.get("handle") or "").strip()
+        saved_at = float(data.get("at") or 0.0)
+        if not handle or saved_at <= 0 or (cur - saved_at) >= self.ttl:
+            return None, 0.0
+        return handle, saved_at
+
+    def save(self, handle: str, now: float | None = None) -> bool:
+        handle = str(handle or "").strip()
+        if not handle:
+            return False
+        ts = time.time() if now is None else now
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                prefix=".session-",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                os.chmod(tmp_path, 0o600)
+                json.dump({"handle": handle, "at": ts}, fh, ensure_ascii=False)
+                fh.write("\n")
+            os.replace(tmp_path, self.path)
+            tmp_path = None
+            return True
+        except OSError:
+            return False
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+    def clear(self) -> None:
+        try:
+            self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+# ── Sanitisation stricte des schémas d'outils Gemini Live ─────────────────────
+
+_VALID_SCHEMA_TYPES = {"OBJECT", "STRING", "INTEGER", "NUMBER", "BOOLEAN", "ARRAY"}
+
+
+def sanitize_live_schema(node: Any, depth: int = 0) -> dict[str, Any]:
+    """Assainit récursivement un schéma JSON pour l'API Gemini Live (v1alpha)."""
+    if depth > 6 or not isinstance(node, dict):
+        return {"type": "STRING"}
+
+    raw_type = str(node.get("type") or "STRING").upper()
+    if raw_type not in _VALID_SCHEMA_TYPES:
+        raw_type = "STRING"
+
+    out: dict[str, Any] = {"type": raw_type}
+    desc = node.get("description")
+    if isinstance(desc, str) and desc.strip():
+        out["description"] = desc.strip()[:360]
+
+    enum_vals = node.get("enum")
+    if isinstance(enum_vals, list) and enum_vals and raw_type == "STRING":
+        clean_enum = [str(v) for v in enum_vals if v is not None]
+        if clean_enum:
+            out["enum"] = clean_enum
+
+    if node.get("nullable") is True:
+        out["nullable"] = True
+
+    if raw_type == "OBJECT":
+        raw_props = node.get("properties")
+        props: dict[str, Any] = {}
+        if isinstance(raw_props, dict):
+            for k, v in raw_props.items():
+                if isinstance(k, str) and k.strip():
+                    props[k] = sanitize_live_schema(v, depth + 1)
+        if not props:
+            # Gemini Live refuse les OBJECT sans properties
+            fallback: dict[str, Any] = {"type": "STRING"}
+            if "description" in out:
+                fallback["description"] = out["description"]
+            return fallback
+        out["properties"] = props
+        req = node.get("required")
+        if isinstance(req, list):
+            clean_req = [str(r) for r in req if isinstance(r, str) and r in props]
+            if clean_req:
+                out["required"] = clean_req
+    elif raw_type == "ARRAY":
+        items = node.get("items")
+        out["items"] = sanitize_live_schema(items, depth + 1) if isinstance(items, dict) else {"type": "STRING"}
+
+    return out
+
+
+def prepare_live_declarations(raw_decls: list[dict[str, Any]], blocking: bool = False) -> list[dict[str, Any]]:
+    """Construit la liste propre et dédupliquée de déclarations pour Gemini Live."""
+    cleaned: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for decl in raw_decls or []:
+        if not isinstance(decl, dict):
+            continue
+        name = str(decl.get("name") or "").strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        entry: dict[str, Any] = {
+            "name": name,
+            "description": _clip(decl.get("description") or f"Outil Katana {name}", 520),
+        }
+        params = decl.get("parameters")
+        if isinstance(params, dict):
+            san = sanitize_live_schema(params)
+            if san.get("type") == "OBJECT" and san.get("properties"):
+                entry["parameters"] = san
+        if blocking:
+            entry["behavior"] = "BLOCKING"
+        cleaned.append(entry)
+    return cleaned
+
+
+# ── Classification parallèle vs séquentielle des outils ───────────────────────
+
+_SEQUENTIAL_EXACT = {
+    "shell_control",
+    "agent_focus",
+    "agent_close",
+    "agent_send",
+    "agent_set_model",
+    "agent_dispatch",
+    "agent_swarm",
+    "agent_stop",
+    "agent_permission",
+}
+_HYPR_READONLY_ACTIONS = {"list", "current", "get", "state", "active"}
+
+
+def is_sequential_tool(fname: str, args: dict[str, Any] | None = None) -> bool:
+    """Détermine si un outil touche la GUI/focus et doit rester strictement séquentiel."""
+    name = str(fname or "").strip()
+    if name.startswith("pc_"):
+        return True
+    if name in _SEQUENTIAL_EXACT:
+        return True
+    if name in {"hypr_workspace", "hypr_windows"}:
+        act = str((args or {}).get("action") or "").strip().lower()
+        return act not in _HYPR_READONLY_ACTIONS
+    return False
+
+
+def group_tool_batches(calls: list[dict[str, Any]]) -> list[tuple[bool, list[dict[str, Any]]]]:
+    """Découpe un lot d'appels en tranches (is_parallel, calls) en préservant les frontières GUI."""
+    batches: list[tuple[bool, list[dict[str, Any]]]] = []
+    for call in calls:
+        seq = is_sequential_tool(call.get("name", ""), call.get("args"))
+        if seq:
+            batches.append((False, [call]))
+        elif batches and batches[-1][0]:
+            batches[-1][1].append(call)
+        else:
+            batches.append((True, [call]))
+    return batches
+
+
+# ── Pont dynamique vers bin/ano-agents ────────────────────────────────────────
+
+
+def _default_agents_bin() -> Path:
+    here = Path(__file__).resolve().parent / "ano-agents"
+    if here.is_file():
+        return here
+    local_bin = HOME / ".local/bin/ano-agents"
+    if local_bin.is_file():
+        return local_bin
+    return here
+
+
+class AgentsBridge:
+    """Pont propre et résilient vers `bin/ano-agents` (exports `katana-core` + repli)."""
+
+    def __init__(self, agents_path: Path | None = None, module: Any = None):
+        self.agents_path = Path(agents_path) if agents_path else _default_agents_bin()
+        self._module = module
+        self._lock = threading.RLock()
+
+    def load(self) -> Any:
+        with self._lock:
+            if self._module is not None:
+                return self._module
+            if not self.agents_path.is_file():
+                raise FileNotFoundError(f"Script ano-agents introuvable : {self.agents_path}")
+            loader = importlib.machinery.SourceFileLoader("ano_agents_bridge", str(self.agents_path))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            if spec is None:
+                raise RuntimeError("Impossible de créer le spec importlib pour ano-agents")
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            self._module = mod
+            return mod
+
+    def exports_info(self) -> dict[str, bool]:
+        mod = self.load()
+        return {
+            "get_voice_tool_bundle": callable(getattr(mod, "get_voice_tool_bundle", None)),
+            "execute_voice_tool": callable(getattr(mod, "execute_voice_tool", None)),
+            "append_voice_turn": callable(getattr(mod, "append_voice_turn", None)),
+            "friendly_tool_label": callable(getattr(mod, "friendly_tool_label", None)),
+            "extract_badge_meta": callable(getattr(mod, "extract_badge_meta", None)),
+        }
+
+    def get_tool_bundle(self, cwd: str = "") -> dict[str, Any]:
+        mod = self.load()
+        fn = getattr(mod, "get_voice_tool_bundle", None)
+        if callable(fn):
+            bundle = fn(cwd=cwd)
+            if isinstance(bundle, dict):
+                return {
+                    "declarations": list(bundle.get("declarations") or []),
+                    "system_context": str(bundle.get("system_context") or ""),
+                }
+
+        # Repli compatible si katana-core n'expose pas encore get_voice_tool_bundle
+        decls = mod._native_tool_declarations() if hasattr(mod, "_native_tool_declarations") else []
+        ctx_parts = []
+        if cwd:
+            ctx_parts.append(f"Dossier actif : {cwd}")
+        try:
+            snap = mod.snapshot({}) if hasattr(mod, "snapshot") else {"agents": [], "perms": []}
+            agents = snap.get("agents") or []
+            if agents:
+                brief = ", ".join(f"{a.get('kind')}:{a.get('project')}({a.get('status')})" for a in agents[:6])
+                ctx_parts.append(f"Agents actifs ({len(agents)}) : {brief}")
+            perms = snap.get("perms") or []
+            if perms:
+                ctx_parts.append(f"Permissions en attente : {len(perms)}")
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            _log(f"contexte snapshot ignoré : {exc}")
+        try:
+            mem = mod.load_ano_long_term_summary() if hasattr(mod, "load_ano_long_term_summary") else ""
+            if mem:
+                ctx_parts.append(f"Mémoire long terme : {_clip(mem, 400)}")
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            _log(f"contexte mémoire ignoré : {exc}")
+        return {"declarations": list(decls), "system_context": "\n".join(ctx_parts)}
+
+    def friendly_label(self, fname: str, args: dict[str, Any] | None = None) -> str:
+        args = args if isinstance(args, dict) else {}
+        try:
+            mod = self.load()
+            fn = getattr(mod, "friendly_tool_label", None) or getattr(mod, "_friendly_tool_start", None)
+            if callable(fn):
+                return str(fn(fname, args))
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+            _log(f"friendly_label repli pour {fname} : {exc}")
+        return f"Action : {fname}…"
+
+    def badge_meta(self, fname: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        args = args if isinstance(args, dict) else {}
+        try:
+            mod = self.load()
+            fn = getattr(mod, "extract_badge_meta", None) or getattr(mod, "_extract_badge_meta", None)
+            if callable(fn):
+                meta = fn(fname, args)
+                return dict(meta) if isinstance(meta, dict) else {}
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+            _log(f"badge_meta repli pour {fname} : {exc}")
+        return {}
+
+    def execute_tool(
+        self,
+        fname: str,
+        args: dict[str, Any] | None = None,
+        ctx_state: dict[str, Any] | None = None,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        args = args if isinstance(args, dict) else {}
+        ctx = ctx_state if isinstance(ctx_state, dict) else {}
+        mod = self.load()
+
+        fn = getattr(mod, "execute_voice_tool", None)
+        if callable(fn):
+            res = fn(fname, args, ctx_state=ctx, emit=emit)
+            if isinstance(res, dict):
+                elapsed = int(res.get("ms") if res.get("ms") is not None else (time.monotonic() - t0) * 1000)
+                return {
+                    "ok": bool(res.get("ok", False)),
+                    "result": res.get("result", ""),
+                    "summary": str(res.get("summary") or _clip(res.get("result"), 140)),
+                    "badge_type": str(res.get("badge_type") or fname),
+                    "badge": dict(res.get("badge") or {}),
+                    "image_b64": res.get("image_b64"),
+                    "mime": res.get("mime") or ("image/jpeg" if res.get("image_b64") else None),
+                    "ms": max(0, elapsed),
+                }
+
+        # Repli sur _execute_commander_call si execute_voice_tool n'est pas encore présent
+        if "agents_by_id" not in ctx:
+            try:
+                snap = mod.snapshot({})
+                ctx["agents_by_id"] = {a["id"]: a for a in snap.get("agents", [])}
+            except (OSError, RuntimeError, ValueError, TypeError) as exc:
+                _log(f"snapshot agents_by_id ignoré : {exc}")
+                ctx["agents_by_id"] = {}
+        ctx.setdefault("default_cwd", str(HOME))
+        ctx.setdefault("pending_images", [])
+        before_imgs = len(ctx["pending_images"])
+
+        ok, out, _btype, blabel = mod._execute_commander_call(fname, args, ctx)
+        img_b64 = None
+        mime = None
+        new_imgs = ctx["pending_images"][before_imgs:]
+        if new_imgs:
+            last_img = new_imgs[-1]
+            img_b64 = last_img.get("data")
+            mime = last_img.get("mimeType") or "image/jpeg"
+        elapsed = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": bool(ok),
+            "result": out,
+            "summary": str(blabel or _clip(out, 140)),
+            "image_b64": img_b64,
+            "mime": mime,
+            "ms": max(0, elapsed),
+        }
+
+    def restore_overlay(
+        self,
+        ctx_state: dict[str, Any] | None,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+    ) -> bool:
+        if not isinstance(ctx_state, dict):
+            return False
+        if not ctx_state.get("overlay_hidden") or ctx_state.get("keep_overlay_closed"):
+            return False
+        prev_emit = ctx_state.get("_emit")
+        if callable(emit):
+            ctx_state["_emit"] = emit
+        try:
+            mod = self.load()
+            fn = getattr(mod, "restore_voice_overlay", None) or getattr(mod, "_restore_agentos_overlay", None)
+            if callable(fn):
+                fn(ctx_state)
+                return True
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            _log(f"restauration overlay ignorée : {exc}")
+        finally:
+            if callable(emit):
+                if prev_emit is None:
+                    ctx_state.pop("_emit", None)
+                else:
+                    ctx_state["_emit"] = prev_emit
+        return False
+
+    def append_turn(self, role: str, text: str, tools: list[dict[str, Any]] | None = None) -> bool:
+        clean_text = str(text or "").strip()
+        if not clean_text and not tools:
+            return False
+        try:
+            mod = self.load()
+            fn = getattr(mod, "append_voice_turn", None)
+            if callable(fn):
+                fn(role, clean_text, tools=tools or [])
+                return True
+            if hasattr(mod, "load_chat_history") and hasattr(mod, "save_chat_history"):
+                hist = mod.load_chat_history()
+                hist.append({
+                    "role": "user" if role == "user" else "ai",
+                    "text": clean_text,
+                    "executed": list(tools or []),
+                    "source": "voice",
+                    "ts": int(time.time() * 1000),
+                })
+                mod.save_chat_history(hist)
+                return True
+        except Exception as exc:  # noqa: BLE001
+            _log(f"append_turn échec : {exc}")
+        return False
+
+    def capture_screen_frame(self) -> tuple[bytes | None, str]:
+        """Capture une image JPEG légère de l'écran actif pour `screen_context` (sans voler le focus)."""
+        if not shutil.which("grim"):
+            return None, "image/jpeg"
+        cmd = ["grim", "-t", "jpeg", "-q", "76", "-"]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=4.0, check=False)
+            if r.returncode != 0 or not r.stdout:
+                return None, "image/jpeg"
+            raw = r.stdout
+            try:
+                from PIL import Image
+
+                img = Image.open(io.BytesIO(raw))
+                if img.width > 1280:
+                    ratio = 1280 / float(img.width)
+                    img = img.resize((1280, max(1, int(img.height * ratio))), Image.Resampling.BILINEAR)
+                buf = io.BytesIO()
+                img.convert("RGB").save(buf, format="JPEG", quality=76, optimize=True)
+                return buf.getvalue(), "image/jpeg"
+            except (ImportError, OSError, ValueError):
+                return raw, "image/jpeg"
+        except (OSError, subprocess.TimeoutExpired):
+            return None, "image/jpeg"
+
+
+# ── Lecteur Audio PipeWire (pw-cat --playback) avec barge-in immédiat ─────────
+
+
+class AudioPlayer:
+    """Sortie audio 24 kHz s16le via `pw-cat --playback` avec file dédiée et barge-in instantané."""
+
+    def __init__(self, rate: int = OUT_RATE, mute: bool = False):
+        self.rate = rate
+        self.mute = mute
+        self._lock = threading.RLock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=256)
+        self._thread: threading.Thread | None = None
+        self._ends_at = 0.0
+        self._generation = 0
+        self._received_bytes = 0
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    @property
+    def ends_at(self) -> float:
+        with self._lock:
+            return self._ends_at
+
+    @property
+    def received_bytes(self) -> int:
+        with self._lock:
+            return self._received_bytes
+
+    @property
+    def is_speaking(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self._ends_at + ECHO_TAIL_S
+
+    def _ensure_worker(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._writer_loop, name="katana-pw-play", daemon=True)
+        self._thread.start()
+
+    def _spawn_proc(self) -> subprocess.Popen[bytes] | None:
+        try:
+            return subprocess.Popen(
+                [
+                    "pw-cat",
+                    "--playback",
+                    "--rate",
+                    str(self.rate),
+                    "--channels",
+                    "1",
+                    "--format",
+                    "s16",
+                    "--media-role",
+                    "Assistant",
+                    "--latency",
+                    "60ms",
+                    "-",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            _log(f"pw-cat playback indisponible : {exc}")
+            return None
+
+    def _writer_loop(self) -> None:
+        while True:
+            chunk = self._queue.get()
+            if chunk is None:
+                break
+            if self.mute:
+                continue
+            with self._lock:
+                proc = self._proc
+                if proc is None or proc.poll() is not None:
+                    proc = self._spawn_proc()
+                    self._proc = proc
+            if proc is None or proc.stdin is None:
+                continue
+            try:
+                proc.stdin.write(chunk)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                with self._lock:
+                    self._proc = None
+
+    def write(self, pcm: bytes) -> float:
+        """Enfile un bloc PCM 24 kHz et retourne le délai (s) avant lecture estimée."""
+        if not pcm:
+            return 0.0
+        now = time.monotonic()
+        dur = len(pcm) / float(self.rate * 2)
+        with self._lock:
+            starts_in = max(0.08, self._ends_at - now)
+            self._ends_at = max(self._ends_at, now + 0.08) + dur
+            self._received_bytes += len(pcm)
+            if not self.mute:
+                self._ensure_worker()
+        if not self.mute:
+            try:
+                self._queue.put_nowait(pcm)
+            except queue.Full:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._queue.put_nowait(pcm)
+                except queue.Full:
+                    pass
+        return starts_in
+
+    def interrupt(self) -> int:
+        """Barge-in immédiat : vide la file audio et coupe pw-cat sans délai."""
+        with self._lock:
+            self._generation += 1
+            gen = self._generation
+            self._ends_at = 0.0
+            while True:
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    break
+            proc = self._proc
+            self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return gen
+
+    def stop(self) -> None:
+        self.interrupt()
+
+
+# ── Instruction système Katana Live ───────────────────────────────────────────
+
+
+def build_katana_voice_prompt(system_context: str = "", cwd: str = "", city: str = "") -> str:
+    now_str = dt.datetime.now().astimezone().strftime("%A %d %B %Y, %H:%M")
+    ctx_clean = system_context.strip()
+    cwd_line = f"Dossier de travail courant : {cwd}.\n" if cwd else ""
+    city_line = f"Ville de référence : {city}.\n" if city else ""
+    if ctx_clean and "Tu es Katana AI" in ctx_clean:
+        return (
+            f"{ctx_clean}\n\n"
+            "COMPLÉMENT SESSION AUDIO LIVE :\n"
+            "- Pas de Markdown, pas de listes lues à voix haute : 1 à 3 phrases orales fluides.\n"
+            "- Pour la vision (`pc_screenshot`, `pc_act`), l'image réelle de l'écran arrive directement dans ton flux vidéo Live.\n"
+            "- Si l'utilisateur t'interrompt, adapte-toi immédiatement à sa nouvelle consigne.\n"
+            f"{cwd_line}{city_line}Date et heure : {now_str}."
+        )
+    ctx_block = f"\nCONTEXTE TEMPS RÉEL DU POSTE :\n{ctx_clean}\n" if ctx_clean else ""
+    return (
+        "Tu es Katana AI, le commandant vocal temps réel d'Agent OS sur Arch Linux / Hyprland.\n"
+        "Tu parles en français, de manière ultra-réactive, naturelle, directe et concise : "
+        "tes réponses orales font 1 à 3 phrases maximum, SANS Markdown, SANS listes à puces et SANS blocs de code lus à voix haute.\n"
+        "Tu disposes de TOUS les outils réels de Katana : pilotage d'agents (agy_subagent, parallel_subagents, agent_dispatch, "
+        "agent_send, agent_set_model, agent_detail, agent_stop), recherche et lecture de code (project_search, read_file_snippet, "
+        "git_inspect), terminal (run_shell), Computer Use temps réel (pc_screenshot, pc_act, pc_mouse, pc_keyboard, pc_wait), "
+        "Hyprland (hypr_workspace, hypr_windows), shell et système (shell_control, system_control, outils ANO-GPT).\n"
+        "RÈGLES IMPÉRATIVES EN MODE VOCAL LIVE :\n"
+        "- Agis immédiatement dès que l'utilisateur demande une action : n'explique pas comment faire, appelle les outils adaptés.\n"
+        "- Pour une action un peu longue (audit, sous-agent, build/test ciblé), annonce en quelques mots ce que tu lances, "
+        "puis confirme le résultat RÉEL une fois l'outil terminé.\n"
+        "- N'invente JAMAIS qu'une action a réussi : lis toujours le champ `ok` et le résultat réel retourné par l'outil. "
+        "En cas d'échec, dis-le franchement et propose ou tente aussitôt une alternative.\n"
+        "- Pour les outils de vision / Computer Use (`pc_screenshot`, `pc_act`), l'image réelle de l'écran t'est transmise dans le flux vidéo Live : "
+        "vérifie visuellement avant d'affirmer quoi que ce soit.\n"
+        "- Si l'utilisateur t'interrompt, adapte-toi instantanément à sa nouvelle consigne sans répéter ce que tu disais.\n"
+        f"{cwd_line}{city_line}Date et heure : {now_str}.{ctx_block}"
+    )
+
+
+# ── Moteur Vocal Temps Réel Katana Live ───────────────────────────────────────
+
+
+class VoiceEngine:
+    """Machine d'état complète et orchestration Gemini Live + PipeWire + pont Katana."""
+
+    def __init__(
+        self,
+        cfg: dict[str, Any] | None = None,
+        bridge: AgentsBridge | None = None,
+        session_store: SessionStore | None = None,
+        player: AudioPlayer | None = None,
+        emit_fn: Callable[[dict[str, Any]], None] | None = None,
+        live_runner: Callable[[], Any] | None = None,
+    ):
+        self.cfg = dict(cfg) if cfg is not None else load_config()
+        self.bridge = bridge if bridge is not None else AgentsBridge()
+        self.session_store = session_store if session_store is not None else SessionStore()
+        self.player = player if player is not None else AudioPlayer()
+        self._emit_fn = emit_fn
+        self._live_runner = live_runner
+
+        self.is_open = False
+        self.phase = "idle"
+        self.mic = False
+        self.mode = normalize_mode(self.cfg.get("mode"), default="handsfree")
+        self.voice = normalize_voice(self.cfg.get("voice"), default="Charon")
+        self.model = ""
+        self.connected = False
+        self.error = ""
+        self.cwd = str(HOME)
+        self.screen_context = bool(self.cfg.get("screen_context", False))
+
+        self.handle, saved_epoch = self.session_store.load()
+        self.handle_at = (time.monotonic() - max(0.0, time.time() - saved_epoch)) if self.handle else 0.0
+
+        self.turn_id = 0
+        self._user_turn_id = 0
+        self._assistant_turn_id = 0
+        self._user_partial = ""
+        self._assistant_partial = ""
+        self._turn_tools: list[dict[str, Any]] = []
+        self._tool_call_seq = 0
+        self._turn_audio_done = True
+        self._drop_audio_until_turn_end = False
+
+        self._session: Any = None
+        self._run_task: asyncio.Task[Any] | None = None
+        self._pending_texts: list[str] = []
+        self._waiting_text = ""
+        self._waiting_since = 0.0
+        self._waiting_retried = False
+        self._force_reconnect = False
+        self._reconnect_fast = False
+
+        self._last_state_key: tuple[Any, ...] | None = None
+        self._last_level_ts = 0.0
+        self._level_handles: list[asyncio.TimerHandle] = []
+        self._tool_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="katana-vtool")
+
+    # ── Émission IPC JSON-lines ───────────────────────────────────────────────
+
+    def _emit_raw(self, payload: dict[str, Any]) -> None:
+        if self._emit_fn is not None:
+            self._emit_fn(payload)
+            return
+        try:
+            OUT.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            OUT.flush()
+        except OSError:
+            pass
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "type": "state",
+            "open": bool(self.is_open),
+            "phase": self.phase if self.phase in VALID_PHASES else "idle",
+            "mic": bool(self.mic),
+            "mode": self.mode,
+            "voice": self.voice,
+            "model": self.model,
+            "connected": bool(self.connected),
+            "error": self.error,
+        }
+
+    def emit_state(self, force: bool = False) -> None:
+        st = self.state_dict()
+        key = (
+            st["open"],
+            st["phase"],
+            st["mic"],
+            st["mode"],
+            st["voice"],
+            st["model"],
+            st["connected"],
+            st["error"],
+        )
+        if not force and key == self._last_state_key:
+            return
+        self._last_state_key = key
+        self._emit_raw(st)
+
+    def emit_level(self, input_lvl: float, output_lvl: float, force: bool = False) -> None:
+        if not force:
+            if not self.is_open or self.phase not in ("listening", "speaking"):
+                return
+            now = time.monotonic()
+            if (now - self._last_level_ts) < LEVEL_INTERVAL:
+                return
+            self._last_level_ts = now
+        self._emit_raw({
+            "type": "level",
+            "input": round(max(0.0, min(1.0, float(input_lvl))), 3),
+            "output": round(max(0.0, min(1.0, float(output_lvl))), 3),
+        })
+
+    def emit_transcript(self, role: str, text: str, partial: bool, turn_id: int) -> None:
+        self._emit_raw({
+            "type": "transcript",
+            "role": "user" if role == "user" else "assistant",
+            "text": str(text),
+            "partial": bool(partial),
+            "turn_id": int(turn_id),
+        })
+
+    def emit_tool_start(self, call_id: str, name: str, label: str, badge: dict[str, Any] | None = None) -> None:
+        self._emit_raw({
+            "type": "tool_start",
+            "call_id": str(call_id),
+            "name": str(name),
+            "label": str(label),
+            "badge": dict(badge or {}),
+        })
+
+    def emit_tool_end(self, call_id: str, name: str, ok: bool, summary: str, ms: int) -> None:
+        self._emit_raw({
+            "type": "tool_end",
+            "call_id": str(call_id),
+            "name": str(name),
+            "ok": bool(ok),
+            "summary": str(summary),
+            "ms": max(0, int(ms)),
+        })
+
+    def emit_plan(self, steps: list[dict[str, str]]) -> None:
+        clean_steps = []
+        for s in steps or []:
+            if not isinstance(s, dict):
+                continue
+            status = str(s.get("status") or "pending")
+            if status not in ("pending", "running", "done", "error"):
+                status = "pending"
+            clean_steps.append({"title": str(s.get("title") or ""), "status": status})
+        self._emit_raw({"type": "plan", "steps": clean_steps})
+
+    def emit_history_sync(self, role: str, text: str, tools: list[dict[str, Any]] | None = None) -> None:
+        self._emit_raw({
+            "type": "history_sync",
+            "role": "user" if role == "user" else "assistant",
+            "text": str(text),
+            "tools": list(tools or []),
+        })
+
+    def emit_error(self, message: str, recoverable: bool = True) -> None:
+        msg = _clip(message, 280)
+        self.error = msg
+        self._emit_raw({"type": "error", "message": msg, "recoverable": bool(recoverable)})
+
+    def _cancel_level_timers(self) -> None:
+        for h in self._level_handles:
+            h.cancel()
+        self._level_handles.clear()
+
+    # ── Synchronisation des tours vocaux ──────────────────────────────────────
+
+    def _finalize_user_partial(self) -> None:
+        txt = self._user_partial.strip()
+        if not txt:
+            self._user_partial = ""
+            return
+        tid = self._user_turn_id or self._next_turn_id()
+        self._user_partial = ""
+        self._user_turn_id = 0
+        self.emit_transcript("user", txt, partial=False, turn_id=tid)
+        self.bridge.append_turn("user", txt, tools=[])
+        self.emit_history_sync("user", txt, tools=[])
+
+    def _finalize_assistant_partial(self) -> None:
+        txt = self._assistant_partial.strip()
+        tools = list(self._turn_tools)
+        tid = self._assistant_turn_id
+        self._assistant_partial = ""
+        self._assistant_turn_id = 0
+        self._turn_tools = []
+        if not txt and not tools:
+            return
+        if txt:
+            self.emit_transcript("assistant", txt, partial=False, turn_id=tid or self._next_turn_id())
+        self.bridge.append_turn("assistant", txt, tools=tools)
+        self.emit_history_sync("assistant", txt, tools=tools)
+
+    def _next_turn_id(self) -> int:
+        self.turn_id += 1
+        return self.turn_id
+
+    # ── Gestion des commandes stdin (JSON-lines) ──────────────────────────────
+
+    async def handle_command(self, msg: dict[str, Any]) -> None:
+        """Traite une commande JSON issue de stdin (Agents.qml)."""
+        if not isinstance(msg, dict):
+            return
+
+        if msg.get("status"):
+            self.emit_state(force=True)
+            return
+
+        if "cwd" in msg and isinstance(msg.get("cwd"), str) and msg["cwd"].strip():
+            self.cwd = os.path.expanduser(msg["cwd"].strip())
+
+        if "screen_context" in msg:
+            new_sc = bool(msg["screen_context"])
+            changed_sc = new_sc != self.screen_context
+            self.screen_context = new_sc
+            if changed_sc and new_sc and self.is_open and self.connected:
+                asyncio.create_task(self._push_screen_context_frame())
+
+        voice_changed = False
+        if msg.get("voice"):
+            nv = normalize_voice(msg["voice"], default=self.voice)
+            if nv != self.voice:
+                self.voice = nv
+                voice_changed = True
+
+        mode_changed = False
+        if msg.get("mode"):
+            nm = normalize_mode(msg["mode"], default=self.mode)
+            if nm != self.mode:
+                self.mode = nm
+                mode_changed = True
+
+        if msg.get("close"):
+            await self.close()
+            return
+
+        if msg.get("reset"):
+            await self.reset()
+            return
+
+        if msg.get("open"):
+            if not self.is_open:
+                await self.open()
+                return
+            # Déjà ouvert : appliquer un éventuel changement de mode / voix ci-dessous
+            if not mode_changed and not voice_changed:
+                self.emit_state(force=True)
+                return
+
+        if msg.get("interrupt"):
+            self.interrupt()
+            return
+
+        if "mic" in msg:
+            await self.set_mic(msg["mic"])
+            return
+
+        if "text" in msg and isinstance(msg.get("text"), str):
+            await self.send_user_text(msg["text"])
+            return
+
+        if mode_changed and self.is_open:
+            if self.mode == "handsfree":
+                self.mic = True
+                if self.connected and self.phase == "idle":
+                    self.phase = "listening"
+            else:
+                self.mic = False
+                await self._send_audio_stream_end()
+                if self.connected and self.phase == "listening":
+                    self.phase = "idle"
+
+        if voice_changed and self.is_open and self.connected and self._session is not None:
+            self._force_reconnect = True
+            self._reconnect_fast = True
+            self.phase = "connecting"
+            self.emit_state()
+            try:
+                await self._session.close()
+            except Exception as exc:  # noqa: BLE001
+                _log(f"fermeture session pour changement de voix : {exc}")
+            return
+
+        self.emit_state()
+
+    async def open(self) -> None:
+        """Active le mode vocal Katana Live (démarre PipeWire + session Gemini Live)."""
+        if self.is_open and self._run_task is not None and not self._run_task.done():
+            # Déjà ouvert : synchronise simplement l'état courant
+            self.emit_state(force=True)
+            return
+
+        self.is_open = True
+        self.error = ""
+        self.connected = False
+        self.phase = "connecting"
+        self.mic = self.mode == "handsfree"
+        self.emit_state(force=True)
+
+        if self._live_runner is not None:
+            self._run_task = asyncio.create_task(self._live_runner())
+        else:
+            self._run_task = asyncio.create_task(self._run_live_loop())
+
+    async def close(self) -> None:
+        """Ferme proprement la session Live et PipeWire (~0 CPU/RAM au repos)."""
+        self._cancel_level_timers()
+        self._finalize_user_partial()
+        self._finalize_assistant_partial()
+
+        task = self._run_task
+        self._run_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                _log(f"arrêt tâche Live : {exc}")
+
+        self.player.stop()
+        self._session = None
+        self.is_open = False
+        self.connected = False
+        self.mic = False
+        self.phase = "idle"
+        self.error = ""
+        self._waiting_text = ""
+        self._pending_texts.clear()
+        self.emit_state(force=True)
+
+    async def reset(self) -> None:
+        """Oublie la poignée de session et repart proprement de zéro."""
+        self.handle = None
+        self.handle_at = 0.0
+        self.session_store.clear()
+        self._pending_texts.clear()
+        self._waiting_text = ""
+        self._user_partial = ""
+        self._assistant_partial = ""
+        self._turn_tools.clear()
+        was_open = self.is_open
+        if was_open:
+            await self.close()
+            await self.open()
+        else:
+            self.emit_state(force=True)
+
+    def interrupt(self) -> None:
+        """Barge-in immédiat : coupe la sortie audio, vide la file, repasse en écoute."""
+        was_speaking = self.player.is_speaking or self.phase == "speaking" or not self._turn_audio_done
+        self.player.interrupt()
+        self._cancel_level_timers()
+        self._turn_audio_done = True
+        if was_speaking:
+            self._drop_audio_until_turn_end = True
+        if self._assistant_partial.strip():
+            self._finalize_assistant_partial()
+        if self.is_open:
+            self.emit_level(0.0, 0.0, force=True)
+            if self.connected:
+                self.phase = "listening" if (self.mic or self.mode == "handsfree") else "idle"
+        self.emit_state(force=True)
+
+    async def set_mic(self, value: Any) -> None:
+        target = (not self.mic) if value == "toggle" else bool(value)
+        if target == self.mic:
+            self.emit_state()
+            return
+        self.mic = target
+        if target:
+            # Activer le micro coupe immédiatement la réponse en cours (barge-in naturel)
+            if self.player.is_speaking or self.phase == "speaking" or not self._turn_audio_done:
+                self.player.interrupt()
+                self._cancel_level_timers()
+                self._turn_audio_done = True
+                self._drop_audio_until_turn_end = True
+                if self.is_open:
+                    self.emit_level(0.0, 0.0, force=True)
+            if self.is_open and self.connected and self.phase not in ("connecting", "tool"):
+                self.phase = "listening"
+        else:
+            await self._send_audio_stream_end()
+            if self.is_open and self.connected and self.phase == "listening":
+                self.phase = "idle"
+        self.emit_state(force=True)
+
+    async def send_user_text(self, text: str) -> None:
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        tid = self._next_turn_id()
+        self.emit_transcript("user", clean, partial=False, turn_id=tid)
+        self.bridge.append_turn("user", clean, tools=[])
+        self.emit_history_sync("user", clean, tools=[])
+
+        self._waiting_text = clean
+        self._waiting_since = time.monotonic()
+        self._waiting_retried = False
+        self._assistant_partial = ""
+        self._turn_tools = []
+
+        if self.player.is_speaking:
+            self.player.interrupt()
+            self._cancel_level_timers()
+        self._drop_audio_until_turn_end = False
+
+        if not self.is_open:
+            self._pending_texts.append(clean)
+            await self.open()
+            return
+
+        if self.connected:
+            self.phase = "thinking"
+            self.emit_state()
+
+        if self.screen_context and self.connected:
+            await self._push_screen_context_frame()
+
+        if not await self._send_text_to_session(clean):
+            self._pending_texts.append(clean)
+
+    async def _send_audio_stream_end(self) -> None:
+        if self._session is None:
+            return
+        try:
+            await self._session.send_realtime_input(audio_stream_end=True)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"audio_stream_end ignoré : {exc}")
+
+    async def _send_text_to_session(self, text: str) -> bool:
+        if self._session is None:
+            return False
+        try:
+            await self._session.send_realtime_input(text=text)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _log(f"envoi texte impossible : {exc}")
+            return False
+
+    async def _push_screen_context_frame(self) -> None:
+        if self._session is None or not self.screen_context:
+            return
+        try:
+            img_bytes, mime = await asyncio.to_thread(self.bridge.capture_screen_frame)
+            if img_bytes:
+                await self._send_visual_frame(self._session, img_bytes, mime)
+        except Exception as exc:  # noqa: BLE001
+            _log(f"capture screen_context ignorée : {exc}")
+
+    async def _send_visual_frame(self, session: Any, img_bytes: bytes, mime: str = "image/jpeg") -> bool:
+        """Envoie une image réelle dans le flux Live pour que Katana voie l'écran."""
+        from google.genai import types
+
+        blob = types.Blob(data=img_bytes, mime_type=mime)
+        try:
+            await session.send_realtime_input(video=blob)
+            return True
+        except TypeError:
+            try:
+                await session.send_realtime_input(media=blob)
+                return True
+            except Exception as exc:  # noqa: BLE001
+                _log(f"envoi visuel media échec : {exc}")
+                return False
+        except Exception as exc:  # noqa: BLE001
+            _log(f"envoi visuel video échec : {exc}")
+            return False
+
+    # ── Construction de la configuration Gemini Live ──────────────────────────
+
+    def _build_live_config(self, model: str) -> Any:
+        from google.genai import types
+
+        bundle = self.bridge.get_tool_bundle(cwd=self.cwd)
+        decls = prepare_live_declarations(bundle.get("declarations") or [], blocking="3.8" in model)
+        sys_prompt = build_katana_voice_prompt(
+            system_context=bundle.get("system_context") or "",
+            cwd=self.cwd,
+            city=str(self.cfg.get("city") or ""),
+        )
+        handle = self.handle if (self.handle and (time.monotonic() - self.handle_at) < HANDLE_TTL) else None
+
+        kwargs: dict[str, Any] = {
+            "response_modalities": ["AUDIO"],
+            "temperature": 0.45,
+            "system_instruction": sys_prompt,
+            "input_audio_transcription": types.AudioTranscriptionConfig(
+                language_codes=[str(self.cfg.get("language") or "fr-FR")]
+            ),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+            "session_resumption": types.SessionResumptionConfig(handle=handle),
+            "context_window_compression": types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            ),
+            "speech_config": types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=self.voice)
+                )
+            ),
+        }
+        if decls:
+            kwargs["tools"] = [{"function_declarations": decls}]
+        return types.LiveConnectConfig(**kwargs)
+
+    # ── Boucle principale Live + PipeWire ─────────────────────────────────────
+
+    async def _run_live_loop(self) -> None:
+        api_key = str(self.cfg.get("api_key") or "").strip()
+        if not api_key:
+            self.phase = "error"
+            self.connected = False
+            self.emit_error("Clé API Gemini introuvable (configure GEMINI_API_KEY ou ANO-GPT).", recoverable=False)
+            self.emit_state(force=True)
+            return
+
+        from google import genai
+
+        client = genai.Client(
+            api_key=api_key,
+            http_options={"api_version": str(self.cfg.get("api_version") or "v1alpha")},
+        )
+        rec_proc: asyncio.subprocess.Process | None = None
+        try:
+            rec_proc = await self._start_mic_process()
+            backoff = 0.8
+            while self.is_open:
+                self.connected = False
+                self.phase = "connecting"
+                self.emit_state()
+
+                reason = await self._connect_and_serve(client, rec_proc)
+                if not self.is_open:
+                    return
+                if reason in ("goaway", "voice_switch", "watchdog"):
+                    backoff = 0.8
+                    await asyncio.sleep(0.12)
+                else:
+                    await asyncio.sleep(backoff)
+                    backoff = min(12.0, backoff * 1.8)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.connected = False
+            self.phase = "error"
+            self.emit_error(f"Erreur moteur vocal : {exc}", recoverable=True)
+            self.emit_state(force=True)
+        finally:
+            self._session = None
+            self.connected = False
+            if rec_proc is not None and rec_proc.returncode is None:
+                try:
+                    rec_proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    await asyncio.wait_for(rec_proc.wait(), timeout=1.5)
+                except (asyncio.TimeoutError, OSError):
+                    try:
+                        rec_proc.kill()
+                    except OSError:
+                        pass
+            self.player.stop()
+            try:
+                await client.aio.aclose()
+            except Exception as exc:  # noqa: BLE001
+                _log(f"fermeture client genai : {exc}")
+
+    async def _start_mic_process(self) -> asyncio.subprocess.Process | None:
+        if not shutil.which("pw-cat"):
+            self.emit_error("Outil PipeWire `pw-cat` introuvable : mode texte uniquement.", recoverable=True)
+            return None
+        try:
+            return await asyncio.create_subprocess_exec(
+                "pw-cat",
+                "--record",
+                "--rate",
+                str(MIC_RATE),
+                "--channels",
+                "1",
+                "--format",
+                "s16",
+                "--latency",
+                f"{CHUNK_MS}ms",
+                "--media-role",
+                "Communication",
+                "-",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            self.emit_error(f"Impossible d'ouvrir le micro PipeWire : {exc}", recoverable=True)
+            return None
+
+    async def _connect_and_serve(self, client: Any, rec_proc: asyncio.subprocess.Process | None) -> str:
+        last_err = ""
+        models = list(self.cfg.get("models") or DEFAULT_MODELS)
+
+        for model in models:
+            if not self.is_open:
+                return "closed"
+            for handle_attempt in range(2):
+                try:
+                    live_cfg = await asyncio.to_thread(self._build_live_config, model)
+                    async with client.aio.live.connect(model=model, config=live_cfg) as session:
+                        self._session = session
+                        self.model = model.split("/")[-1]
+                        self.connected = True
+                        self.error = ""
+                        self.phase = "thinking" if self._pending_texts else ("listening" if self.mic else "idle")
+                        self.emit_state(force=True)
+
+                        # Vider les messages texte mis en file pendant la reconnexion
+                        while self._pending_texts:
+                            nxt = self._pending_texts[0]
+                            if not await self._send_text_to_session(nxt):
+                                break
+                            self._pending_texts.pop(0)
+
+                        if self.screen_context:
+                            asyncio.create_task(self._push_screen_context_frame())
+
+                        mic_task = asyncio.create_task(self._mic_stream_loop(session, rec_proc))
+                        watch_task = asyncio.create_task(self._watchdog_loop(session))
+                        try:
+                            return await self._receive_loop(session)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            if self._force_reconnect:
+                                return "voice_switch" if self._reconnect_fast else "watchdog"
+                            last_err = str(exc)
+                            raise
+                        finally:
+                            self._force_reconnect = False
+                            self._reconnect_fast = False
+                            mic_task.cancel()
+                            watch_task.cancel()
+                            self._session = None
+                            self.connected = False
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    last_err = str(exc)
+                    low = last_err.lower()
+                    if handle_attempt == 0 and self.handle and ("handle" in low or "resum" in low):
+                        self.handle = None
+                        self.handle_at = 0.0
+                        self.session_store.clear()
+                        continue
+                    break
+
+        self.connected = False
+        self.phase = "error"
+        self.emit_error(last_err or "Gemini Live indisponible", recoverable=True)
+        self.emit_state(force=True)
+        return "error"
+
+    async def _mic_stream_loop(self, session: Any, rec_proc: asyncio.subprocess.Process | None) -> None:
+        if rec_proc is None or rec_proc.stdout is None:
+            return
+        from google.genai import types
+
+        silence = b"\0" * MIC_CHUNK
+        mime = f"audio/pcm;rate={MIC_RATE}"
+        try:
+            while self.is_open:
+                pcm = await rec_proc.stdout.readexactly(MIC_CHUNK)
+                if not self.mic:
+                    continue
+                if self.player.is_speaking:
+                    # Semi-duplex strict : Katana ne s'entend jamais parler
+                    await session.send_realtime_input(audio=types.Blob(data=silence, mime_type=mime))
+                    continue
+                lvl = pcm16_level(pcm, gain=8.5, gate=0.008)
+                self.emit_level(lvl, 0.0)
+                await session.send_realtime_input(audio=types.Blob(data=pcm, mime_type=mime))
+        except (asyncio.IncompleteReadError, asyncio.CancelledError):
+            return
+        except Exception as exc:  # noqa: BLE001
+            _log(f"flux micro interrompu : {exc}")
+
+    async def _watchdog_loop(self, session: Any) -> None:
+        """Garde-fou anti-gel + retour fluide vers l'écoute à la fin de lecture audio."""
+        try:
+            while self.is_open and self.connected:
+                await asyncio.sleep(0.25)
+                if self._turn_audio_done and self.phase == "speaking" and not self.player.is_speaking:
+                    self.phase = "listening" if (self.mic or self.mode == "handsfree") else "idle"
+                    self.emit_state()
+
+                if self._waiting_text:
+                    age = time.monotonic() - self._waiting_since
+                    if age > 14.0 and not self._waiting_retried:
+                        self._waiting_retried = True
+                        self._waiting_since = time.monotonic()
+                        _log("watchdog : renvoi de la requête sans réponse")
+                        await self._send_text_to_session(self._waiting_text)
+                    elif age > 14.0 and self._waiting_retried:
+                        _log("watchdog : reconnexion propre de la session Live")
+                        self._pending_texts.append(self._waiting_text)
+                        self._waiting_text = ""
+                        self._force_reconnect = True
+                        self._reconnect_fast = False
+                        try:
+                            await session.close()
+                        except Exception as exc:  # noqa: BLE001
+                            _log(f"fermeture watchdog : {exc}")
+                        return
+        except asyncio.CancelledError:
+            return
+
+    # ── Réception Live (audio, transcriptions, outils, reprise) ───────────────
+
+    async def _receive_loop(self, session: Any) -> str:
+        loop = asyncio.get_running_loop()
+        while self.is_open:
+            got_any = False
+            async for msg in session.receive():
+                got_any = True
+
+                # 1. Mise à jour poignée session_resumption
+                sru = getattr(msg, "session_resumption_update", None)
+                if sru and getattr(sru, "new_handle", None):
+                    self.handle = str(sru.new_handle)
+                    self.handle_at = time.monotonic()
+                    self.session_store.save(self.handle)
+
+                # 2. goAway : reconnexion transparente sans perdre le contexte
+                if getattr(msg, "go_away", None) is not None:
+                    return "goaway"
+
+                sc = getattr(msg, "server_content", None)
+                tc = getattr(msg, "tool_call", None)
+
+                if tc or (sc and (getattr(sc, "model_turn", None) or getattr(sc, "output_transcription", None))):
+                    self._waiting_text = ""
+
+                # 3. Exécution d'outils Katana (parallèle pour lecture/code, séquentiel pour GUI)
+                if tc and getattr(tc, "function_calls", None):
+                    self._finalize_user_partial()
+                    responses = await self._handle_tool_calls(session, list(tc.function_calls))
+                    if responses:
+                        await session.send_tool_response(function_responses=responses)
+                    if self.is_open and self.connected:
+                        self.phase = "thinking"
+                        self.emit_state()
+
+                if not sc:
+                    continue
+
+                # 4. Transcription utilisateur temps réel (streaming)
+                in_tr = getattr(sc, "input_transcription", None)
+                if in_tr and getattr(in_tr, "text", None):
+                    self._drop_audio_until_turn_end = False
+                    if self._assistant_partial:
+                        self._finalize_assistant_partial()
+                    if not self._user_turn_id:
+                        self._user_turn_id = self._next_turn_id()
+                    self._user_partial += str(in_tr.text)
+                    self.emit_transcript("user", self._user_partial.strip(), partial=True, turn_id=self._user_turn_id)
+                    if self.phase == "listening":
+                        self.phase = "thinking"
+                        self.emit_state()
+
+                # 5. Audio de réponse Katana
+                mturn = getattr(sc, "model_turn", None)
+                if mturn and getattr(mturn, "parts", None):
+                    self._finalize_user_partial()
+                    if not self._drop_audio_until_turn_end:
+                        for part in mturn.parts:
+                            inline = getattr(part, "inline_data", None)
+                            pcm = getattr(inline, "data", None) if inline else None
+                            if pcm:
+                                self._turn_audio_done = False
+                                starts_in = self.player.write(pcm)
+                                if self.phase != "speaking":
+                                    self.phase = "speaking"
+                                    self.emit_state()
+                                self._schedule_output_levels(loop, pcm, starts_in, self.player.generation)
+
+                # 6. Transcription assistant temps réel (streaming)
+                out_tr = getattr(sc, "output_transcription", None)
+                if out_tr and getattr(out_tr, "text", None) and not self._drop_audio_until_turn_end:
+                    self._finalize_user_partial()
+                    if not self._assistant_turn_id:
+                        self._assistant_turn_id = self._next_turn_id()
+                    self._assistant_partial += str(out_tr.text)
+                    self.emit_transcript(
+                        "assistant",
+                        self._assistant_partial.strip(),
+                        partial=True,
+                        turn_id=self._assistant_turn_id,
+                    )
+
+                # 7. Interruption côté serveur (barge-in)
+                if getattr(sc, "interrupted", False):
+                    self.interrupt()
+                    self._drop_audio_until_turn_end = False
+
+                # 8. Fin de tour
+                if getattr(sc, "turn_complete", False):
+                    self._drop_audio_until_turn_end = False
+                    self._finalize_user_partial()
+                    self._finalize_assistant_partial()
+                    self._turn_audio_done = True
+                    if not self.player.is_speaking:
+                        self.phase = "listening" if (self.mic or self.mode == "handsfree") else "idle"
+                        self.emit_state()
+
+            if not got_any:
+                return "eof"
+        return "closed"
+
+    def _schedule_output_levels(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        pcm: bytes,
+        starts_in: float,
+        gen: int,
+    ) -> None:
+        dur = len(pcm) / float(OUT_RATE * 2)
+        slices = max(1, min(6, round(dur / LEVEL_INTERVAL)))
+        step = dur / slices
+        n_samples = len(pcm) // 2
+        if n_samples <= 0:
+            return
+        for idx in range(slices):
+            a = 2 * (idx * n_samples // slices)
+            b = 2 * ((idx + 1) * n_samples // slices)
+            lvl = pcm16_level(pcm[a:b], gain=6.5, gate=0.006)
+
+            def _fire(val: float = lvl, expected_gen: int = gen) -> None:
+                if self.player.generation == expected_gen and self.is_open and self.phase == "speaking":
+                    self.emit_level(0.0, val)
+
+            handle = loop.call_later(starts_in + idx * step, _fire)
+            self._level_handles.append(handle)
+        if len(self._level_handles) > 96:
+            self._level_handles = [h for h in self._level_handles if not h.cancelled()][-64:]
+
+    # ── Exécution des outils Katana (parallèle + séquentiel + vision) ─────────
+
+    async def _handle_tool_calls(self, session: Any, function_calls: list[Any]) -> list[Any]:
+        from google.genai import types
+
+        calls: list[dict[str, Any]] = []
+        for fc in function_calls:
+            self._tool_call_seq += 1
+            cid = str(getattr(fc, "id", None) or f"vcall-{self._tool_call_seq}")
+            name = str(getattr(fc, "name", "") or "")
+            raw_args = getattr(fc, "args", None)
+            args = dict(raw_args) if isinstance(raw_args, dict) else {}
+            label = self.bridge.friendly_label(name, args)
+            badge = self.bridge.badge_meta(name, args)
+            calls.append({"id": cid, "name": name, "args": args, "label": label, "badge": badge})
+
+        if not calls:
+            return []
+
+        self.phase = "tool"
+        self.emit_state()
+
+        # Carte de plan automatique dès qu'un lot comporte plusieurs appels
+        plan_steps: list[dict[str, str]] = []
+        if len(calls) > 1:
+            plan_steps = [{"title": c["label"], "status": "pending"} for c in calls]
+            self.emit_plan(plan_steps)
+
+        call_index = {c["id"]: i for i, c in enumerate(calls)}
+        ctx_state: dict[str, Any] = {
+            "default_cwd": self.cwd,
+            "stream": False,
+            "overlay_hidden": False,
+            "keep_overlay_closed": False,
+            "defer_overlay_restore": True,
+            "pending_images": [],
+        }
+
+        results_by_id: dict[str, dict[str, Any]] = {}
+        loop = asyncio.get_running_loop()
+
+        overlay_show_sent = False
+
+        def _forward_tool_event(ev: dict[str, Any]) -> None:
+            nonlocal overlay_show_sent
+            if not isinstance(ev, dict):
+                return
+            ev_kind = ev.get("type") or ev.get("event")
+            if ev_kind == "plan" and isinstance(ev.get("steps"), list):
+                loop.call_soon_threadsafe(self.emit_plan, ev["steps"])
+            elif ev_kind in ("overlay_hide", "overlay_show"):
+                if ev_kind == "overlay_show":
+                    overlay_show_sent = True
+                loop.call_soon_threadsafe(self._emit_raw, {"type": ev_kind})
+
+        async def _run_one(call: dict[str, Any], isolated_ctx: bool = False) -> None:
+            cid = call["id"]
+            name = call["name"]
+            args = call["args"]
+            idx = call_index[cid]
+            if plan_steps:
+                plan_steps[idx]["status"] = "running"
+                self.emit_plan(plan_steps)
+            self.emit_tool_start(cid, name, call["label"], call["badge"])
+
+            timeout_s = 300.0 if name in ("agy_subagent", "parallel_subagents") else 60.0
+            t0 = time.monotonic()
+            call_ctx = (
+                {**ctx_state, "pending_images": []}
+                if isolated_ctx
+                else ctx_state
+            )
+            try:
+                res = await asyncio.wait_for(
+                    loop.run_in_executor(
+                        self._tool_executor,
+                        lambda: self.bridge.execute_tool(name, args, ctx_state=call_ctx, emit=_forward_tool_event),
+                    ),
+                    timeout=timeout_s,
+                )
+            except asyncio.TimeoutError:
+                res = {
+                    "ok": False,
+                    "result": f"Délai dépassé ({int(timeout_s)} s) pour {name}.",
+                    "summary": f"Timeout · {name}",
+                    "image_b64": None,
+                    "mime": None,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                }
+            except Exception as exc:  # noqa: BLE001
+                res = {
+                    "ok": False,
+                    "result": f"Erreur outil {name} : {_clip(exc, 200)}",
+                    "summary": f"Erreur · {name}",
+                    "image_b64": None,
+                    "mime": None,
+                    "ms": int((time.monotonic() - t0) * 1000),
+                }
+
+            results_by_id[cid] = res
+            self.emit_tool_end(cid, name, res["ok"], res["summary"], res["ms"])
+            merged_badge = {**call["badge"], **(res.get("badge") or {})}
+            self._turn_tools.append({
+                "type": res.get("badge_type") or name,
+                "name": name,
+                "ok": bool(res["ok"]),
+                "label": res["summary"],
+                "summary": res["summary"],
+                "ms": res["ms"],
+                **merged_badge,
+            })
+            if plan_steps:
+                plan_steps[idx]["status"] = "done" if res["ok"] else "error"
+                self.emit_plan(plan_steps)
+
+        try:
+            for is_par, batch in group_tool_batches(calls):
+                if is_par and len(batch) > 1:
+                    await asyncio.gather(*(_run_one(c, isolated_ctx=True) for c in batch))
+                else:
+                    for c in batch:
+                        await _run_one(c, isolated_ctx=False)
+        finally:
+            need_restore = bool(ctx_state.get("overlay_hidden") and not ctx_state.get("keep_overlay_closed"))
+            try:
+                await asyncio.to_thread(self.bridge.restore_overlay, ctx_state, _forward_tool_event)
+            except TypeError:
+                await asyncio.to_thread(self.bridge.restore_overlay, ctx_state)
+            if need_restore and not overlay_show_sent:
+                self._emit_raw({"type": "overlay_show"})
+
+        # Injection visuelle en temps réel + assemblage FunctionResponse dans l'ordre d'origine
+        responses: list[Any] = []
+        for call in calls:
+            res = results_by_id[call["id"]]
+            img_b64 = res.get("image_b64")
+            visual_sent = False
+            if img_b64 and session is not None:
+                try:
+                    img_bytes = base64.b64decode(img_b64)
+                    visual_sent = await self._send_visual_frame(
+                        session, img_bytes, str(res.get("mime") or "image/jpeg")
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"décodage image outil échec : {exc}")
+
+            raw_result = res.get("result")
+            if isinstance(raw_result, (dict, list)):
+                result_str = json.dumps(raw_result, ensure_ascii=False)[:3200]
+            else:
+                result_str = str(raw_result or "")[:3200]
+
+            resp_payload: dict[str, Any] = {
+                "ok": bool(res["ok"]),
+                "summary": str(res["summary"])[:300],
+                "result": result_str,
+            }
+            if visual_sent:
+                resp_payload["visual_frame_sent"] = True
+            responses.append(types.FunctionResponse(id=call["id"], name=call["name"], response=resp_payload))
+        return responses
+
+    def shutdown(self) -> None:
+        self.player.stop()
+        self._tool_executor.shutdown(wait=False, cancel_futures=True)
+
+
+# ── Boucle démon `serve` ──────────────────────────────────────────────────────
+
+
+async def serve_daemon(engine: VoiceEngine | None = None) -> None:
+    """Démon persistant JSON-lines : ~0 CPU/RAM quand `open == False`."""
+    redirect_stdout_to_stderr()
+    eng = engine if engine is not None else VoiceEngine()
+    eng.emit_state(force=True)
+
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+
+    try:
+        while True:
+            line = await reader.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                try:
+                    await eng.handle_command(msg)
+                except Exception as exc:  # noqa: BLE001
+                    _log(f"erreur commande stdin : {exc}")
+                    eng.emit_error(f"Commande invalide : {exc}", recoverable=True)
+    finally:
+        if eng.is_open:
+            await eng.close()
+        eng.shutdown()
+
+
+# ── Utilitaires CLI (--status, --voices, --self-test) ─────────────────────────
+
+
+def cli_status() -> dict[str, Any]:
+    cfg = load_config()
+    store = SessionStore()
+    handle, saved_at = store.load()
+    bridge = AgentsBridge()
+    bridge_ok = False
+    exports: dict[str, bool] = {}
+    tool_count = 0
+    bridge_err = ""
+    try:
+        exports = bridge.exports_info()
+        bundle = bridge.get_tool_bundle()
+        tool_count = len(prepare_live_declarations(bundle.get("declarations") or []))
+        bridge_ok = True
+    except Exception as exc:  # noqa: BLE001
+        bridge_err = str(exc)
+    return {
+        "ok": True,
+        "api_key_configured": bool(cfg.get("api_key")),
+        "api_version": cfg.get("api_version"),
+        "models": cfg.get("models"),
+        "voice": cfg.get("voice"),
+        "mode": cfg.get("mode"),
+        "pw_cat": bool(shutil.which("pw-cat")),
+        "session_handle_valid": bool(handle),
+        "session_handle_age_s": round(max(0.0, time.time() - saved_at), 1) if handle else None,
+        "bridge_loaded": bridge_ok,
+        "bridge_exports": exports,
+        "tool_count": tool_count,
+        "bridge_error": bridge_err,
+    }
+
+
+def cli_voices() -> dict[str, Any]:
+    cfg = load_config()
+    return {
+        "ok": True,
+        "default": cfg.get("voice", "Charon"),
+        "voices": VOICE_CATALOG,
+    }
+
+
+def run_self_test() -> dict[str, Any]:
+    """Auto-vérification rapide 100 % hors-ligne (zéro réseau, zéro audio matériel)."""
+    checks: dict[str, Any] = {}
+    errors: list[str] = []
+
+    # 1. RMS pur Python 3.14 (sans audioop / numpy)
+    silence_rms = pcm16_rms(b"\x00\x00" * 512)
+    tone_arr = array.array("h", [12000 if (i % 2 == 0) else -12000 for i in range(512)])
+    if sys.byteorder != "little":
+        tone_arr.byteswap()
+    tone_rms = pcm16_rms(tone_arr.tobytes())
+    odd_rms = pcm16_rms(b"\x00\x10\x00")
+    rms_ok = silence_rms == 0.0 and 0.30 < tone_rms < 0.45 and 0.0 <= odd_rms <= 1.0
+    checks["rms_python314"] = {"ok": rms_ok, "silence": silence_rms, "tone": round(tone_rms, 4)}
+    if not rms_ok:
+        errors.append("Échec du calcul RMS PCM16")
+
+    # 2. Pont bin/ano-agents & déclarations Live sanitisées
+    bridge = AgentsBridge()
+    try:
+        exports = bridge.exports_info()
+        bundle = bridge.get_tool_bundle(cwd=str(HOME))
+        decls = prepare_live_declarations(bundle.get("declarations") or [], blocking=True)
+        schema_ok = len(decls) > 0 and all(
+            d.get("name") and d.get("description") and d.get("behavior") == "BLOCKING"
+            for d in decls
+        )
+        checks["agents_bridge"] = {
+            "ok": schema_ok,
+            "path": str(bridge.agents_path),
+            "exports": exports,
+            "tool_count": len(decls),
+            "sample_tools": [d["name"] for d in decls[:8]],
+        }
+        if not schema_ok:
+            errors.append("Déclarations d'outils Katana vides ou invalides")
+    except Exception as exc:  # noqa: BLE001
+        checks["agents_bridge"] = {"ok": False, "error": str(exc)}
+        errors.append(f"Pont ano-agents en échec : {exc}")
+
+    # 3. Sanitisation cas limites (OBJECT vide, ARRAY sans items)
+    san_obj = sanitize_live_schema({"type": "object", "properties": {}, "additionalProperties": True})
+    san_arr = sanitize_live_schema({"type": "array"})
+    san_ok = san_obj == {"type": "STRING"} and san_arr == {"type": "ARRAY", "items": {"type": "STRING"}}
+    checks["schema_sanitization"] = {"ok": san_ok}
+    if not san_ok:
+        errors.append("Échec de sanitisation des schémas Live")
+
+    # 4. Machine d'état + barge-in hors-ligne
+    async def _test_fsm() -> bool:
+        events: list[dict[str, Any]] = []
+        with tempfile.TemporaryDirectory() as td:
+            store = SessionStore(Path(td) / "session.json")
+
+            async def _noop_runner() -> None:
+                await asyncio.sleep(30)
+
+            eng = VoiceEngine(
+                cfg={"api_key": "test", "models": list(DEFAULT_MODELS), "voice": "Charon", "mode": "handsfree"},
+                bridge=bridge,
+                session_store=store,
+                player=AudioPlayer(mute=True),
+                emit_fn=events.append,
+                live_runner=_noop_runner,
+            )
+            await eng.handle_command({"open": True, "mode": "handsfree", "voice": "Kore"})
+            opened_ok = eng.is_open and eng.mic and eng.voice == "Kore" and eng.phase == "connecting"
+            eng.connected = True
+            eng.phase = "speaking"
+            eng.player.write(b"\x01\x00" * 2400)
+            await eng.handle_command({"interrupt": True})
+            barge_ok = (not eng.player.is_speaking) and eng.phase == "listening"
+            await eng.handle_command({"close": True})
+            closed_ok = (not eng.is_open) and (not eng.mic) and eng.phase == "idle"
+            eng.shutdown()
+            return opened_ok and barge_ok and closed_ok
+
+    fsm_ok = asyncio.run(_test_fsm())
+    checks["state_machine_barge_in"] = {"ok": fsm_ok}
+    if not fsm_ok:
+        errors.append("Échec de la machine d'état / barge-in")
+
+    return {"ok": len(errors) == 0, "python": sys.version.split()[0], "checks": checks, "errors": errors}
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    cmd = args[0] if args else "--help"
+    if cmd == "serve":
+        asyncio.run(serve_daemon())
+        return 0
+    if cmd == "--status":
+        print(json.dumps(cli_status(), ensure_ascii=False, indent=2))
+        return 0
+    if cmd == "--voices":
+        print(json.dumps(cli_voices(), ensure_ascii=False, indent=2))
+        return 0
+    if cmd == "--self-test":
+        report = run_self_test()
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report["ok"] else 1
+    print(__doc__.strip())
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        raise SystemExit(0)
