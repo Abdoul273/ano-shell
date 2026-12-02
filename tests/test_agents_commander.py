@@ -62,7 +62,9 @@ def test_native_tool_declarations_valid_for_gemini():
         "pc_screenshot",
         "pc_mouse",
         "pc_keyboard",
+        "pc_act",
         "pc_wait",
+        "agy_subagent",
         "run_shell",
         "agent_dispatch",
         "agent_set_model",
@@ -418,3 +420,100 @@ def test_computer_use_coords_grid_prune_and_antigravity_guard(tmp_path, monkeypa
     monkeypatch.delenv("YDOTOOL_SOCKET", raising=False)
     env = mod._input_env()
     assert env.get("YDOTOOL_SOCKET") == str(fake_sock)
+
+
+def test_pc_act_batch_and_agy_subagent_stream_json(tmp_path, monkeypatch):
+    import io
+    import json
+
+    mod = _load_agents()
+
+    # 1. Parsing tabulations sur `agy models`
+    tab_raw = "gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+    assert mod._parse_agy_models_output(tab_raw) == [
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"),
+    ]
+
+    # 2. Profils rapides Computer Use (Gemini 3 Flash minimal + 2.5 Flash-Lite en tête)
+    fast_names = [m for m, _ in mod._GEMINI_FAST_PROFILES]
+    assert fast_names[0] == "gemini-3-flash-preview"
+    assert "gemini-2.5-flash-lite" in fast_names[:2]
+
+    # 3. Séquence batch `pc_act` en 1 appel
+    ops = []
+    monkeypatch.setattr(mod, "_ensure_desktop_visible", lambda _ctx: None)
+    monkeypatch.setattr(mod, "tool_pc_mouse", lambda **kw: (ops.append(("mouse", kw["action"], kw["x"], kw["y"])) or (True, "ok")))
+    monkeypatch.setattr(mod, "tool_pc_keyboard", lambda **kw: (ops.append(("kbd", kw["action"], kw["text"], kw["press_enter"])) or (True, "ok")))
+    monkeypatch.setattr(mod, "tool_pc_screenshot", lambda **kw: (ops.append(("shot",)) or (True, "capture OK")))
+
+    ok_b, out_b = mod.tool_pc_act(
+        steps=[
+            {"op": "click", "x": 400, "y": 800},
+            {"op": "wait", "ms": 30},
+            {"op": "type", "text": "salut", "press_enter": True},
+        ],
+        capture_after=True,
+        ctx_state={},
+    )
+    assert ok_b is True
+    assert "3 étapes" in out_b and "capture OK" in out_b
+    assert ops == [("mouse", "click", 400, 800), ("kbd", "type", "salut", True), ("shot",)]
+
+    # 4. Sous-agent officiel `agy_subagent` (stream-json NDJSON)
+    ndjson_lines = [
+        json.dumps({"event": "init", "conversation_id": "conv-abc-123456", "init": {"model": "gemini-4-hydrogen-medium"}}),
+        json.dumps({"event": "tool_use", "name": "view_file", "input": {"Path": "bin/ano-agents"}}),
+        json.dumps({
+            "event": "result",
+            "result": {
+                "conversation_id": "conv-abc-123456",
+                "status": "OK",
+                "response": "Audit terminé : tout est propre.",
+                "duration_seconds": 6.4,
+                "usage": {"total_tokens": 1240},
+            },
+        }),
+    ]
+
+    class _FakeProc:
+        returncode = 0
+
+        def __init__(self):
+            self.stdout = io.StringIO("\n".join(ndjson_lines) + "\n")
+            self.stderr = io.StringIO("")
+
+        def wait(self, timeout=5):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    launched_cmds = []
+    monkeypatch.setattr(mod.shutil, "which", lambda n: "/usr/bin/agy" if n == "agy" else None)
+    monkeypatch.setattr(mod, "list_agy_models", lambda force_refresh=False: list(mod._AGY_FALLBACK_MODELS))
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **kw: (launched_cmds.append(cmd) or _FakeProc()))
+
+    emitted = []
+    monkeypatch.setattr(mod, "_emit_stream", lambda ev: emitted.append(ev))
+    ctx = {"stream": True}
+    ok_a, out_a, meta_a = mod.tool_agy_subagent(
+        task="Audite le dépôt",
+        cwd=str(tmp_path),
+        model="hydrogen",
+        effort="medium",
+        mode="plan",
+        ctx_state=ctx,
+    )
+    assert ok_a is True
+    assert "Audit terminé" in out_a
+    assert "conv-abc-123456" in out_a
+    assert meta_a["conversation_id"] == "conv-abc-123456"
+    assert meta_a["agent_id"] == "agy:conv-abc-123"
+    assert ctx["last_agy_conv_id"] == "conv-abc-123456"
+    assert "--output-format" in launched_cmds[0] and "stream-json" in launched_cmds[0]
+    assert "-p" in launched_cmds[0] and "Audite le dépôt" in launched_cmds[0]
+    assert any(e.get("event") == "status" for e in emitted)

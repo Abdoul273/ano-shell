@@ -1946,7 +1946,7 @@ def _parse_agy_models_output(raw_text):
         line = line.strip()
         if not line or "Fetching available models" in line:
             continue
-        m = re.match(r"^([a-z0-9][a-z0-9._-]{2,})\s{2,}(.+?)\s*$", line)
+        m = re.match(r"^([a-z0-9][a-z0-9._-]{2,})(?:\t+|\s{2,})(.+?)\s*$", line)
         if m:
             slug, label = m.group(1).strip(), m.group(2).strip()
             if slug not in seen:
@@ -3494,7 +3494,7 @@ def _ensure_desktop_visible(ctx_state):
     except (OSError, subprocess.TimeoutExpired):
         pass
     ctx_state["overlay_hidden"] = True
-    time.sleep(0.42)
+    time.sleep(0.24)
 
 
 def _restore_agentos_overlay(ctx_state):
@@ -3599,7 +3599,7 @@ def _render_screenshot_b64(raw_bytes, grid=True, region=None):
         cy2 = max(cy1 + 2, min(orig_h, round((ry2 / 1000.0) * orig_h)))
         img = img.crop((cx1, cy1, cx2, cy2))
 
-    max_w = 1280
+    max_w = 1024
     if img.width > max_w:
         new_h = max(1, round(img.height * (max_w / img.width)))
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
@@ -3640,7 +3640,7 @@ def _render_screenshot_b64(raw_bytes, grid=True, region=None):
         img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
 
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=82, optimize=True)
+    img.save(buf, format="JPEG", quality=72, optimize=True)
     return base64.b64encode(buf.getvalue()).decode("ascii"), img.size
 
 
@@ -3727,13 +3727,13 @@ def _pc_move_cursor(px, py):
     if not ok:
         ok, _ = _hypr_dispatch("", f"movecursor {ix} {iy}")
     if ok:
-        time.sleep(0.03)
+        time.sleep(0.015)
         cur = _hypr_json("cursorpos") or {}
         if cur.get("x") is not None and abs(float(cur["x"]) - ix) <= 6 and abs(float(cur["y"]) - iy) <= 6:
             return True, f"Curseur → ({ix},{iy})"
         # Repli syntaxe legacy directe si Lua n'a pas déplacé le curseur
         _hypr_dispatch("", f"movecursor {ix} {iy}")
-        time.sleep(0.03)
+        time.sleep(0.015)
         cur = _hypr_json("cursorpos") or {}
         if cur.get("x") is not None and abs(float(cur["x"]) - ix) <= 6 and abs(float(cur["y"]) - iy) <= 6:
             return True, f"Curseur → ({ix},{iy})"
@@ -3793,7 +3793,7 @@ def tool_pc_mouse(
 
     def _maybe_capture(ok_res, msg_res):
         if ok_res and capture_after:
-            time.sleep(0.38)
+            time.sleep(0.22)
             cap_ok, cap_msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
             if cap_ok:
                 return True, f"{msg_res}\n{cap_msg}"
@@ -3814,7 +3814,7 @@ def tool_pc_mouse(
             mok, mmsg = _pc_move_cursor(px, py)
             if not mok:
                 return False, f"Clic annulé : {mmsg}"
-            time.sleep(0.04)
+            time.sleep(0.025)
         mask = "0xC1" if act == "right_click" else ("0xC2" if act == "middle_click" else "0xC0")
         yd_args = ["click"]
         if act == "double_click":
@@ -3953,7 +3953,7 @@ def tool_pc_keyboard(
 
     def _maybe_capture(ok_res, msg_res):
         if ok_res and capture_after:
-            time.sleep(0.42)
+            time.sleep(0.24)
             cap_ok, cap_msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
             if cap_ok:
                 return True, f"{msg_res}\n{cap_msg}"
@@ -3970,15 +3970,15 @@ def tool_pc_keyboard(
             return False, "Texte vide à saisir."
         if clear_first:
             _pc_send_key_combo("ctrl+a")
-            time.sleep(0.04)
+            time.sleep(0.03)
             _pc_send_key_combo("backspace")
-            time.sleep(0.04)
+            time.sleep(0.03)
 
         is_simple_ascii = all(32 <= ord(ch) <= 126 for ch in txt) and len(txt) <= 120
         typed_ok = False
         method = ""
         if is_simple_ascii and shutil.which("ydotool"):
-            ok_t, _ = _ydotool_run(["type", "-d", "10", "-H", "8", "-f", "-"], stdin_text=txt, timeout=max(3.5, len(txt) * 0.04 + 2.0))
+            ok_t, _ = _ydotool_run(["type", "-d", "4", "-H", "4", "-f", "-"], stdin_text=txt, timeout=max(3.0, len(txt) * 0.025 + 1.5))
             if ok_t:
                 typed_ok, method = True, "ydotool"
 
@@ -4023,6 +4023,227 @@ def tool_pc_wait(seconds=1.0, capture_after=True, ctx_state=None):
         ok, msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
         return ok, f"Attente de {sec:.1f} s terminée.\n{msg}"
     return True, f"Attente de {sec:.1f} s terminée."
+
+
+def tool_pc_act(steps=None, capture_after=True, ctx_state=None):
+    """Exécute une séquence atomique d'actions GUI (clic, saisie, touche, scroll, drag, pause) en 1 seul appel LLM."""
+    if not isinstance(steps, list) or not steps:
+        return False, "Liste `steps` vide pour pc_act."
+    _ensure_desktop_visible(ctx_state)
+    done_log = []
+    for idx, step in enumerate(steps[:12], start=1):
+        if not isinstance(step, dict):
+            continue
+        op = _fold_text(step.get("op") or step.get("action") or "")
+        if op in ("click", "left_click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll"):
+            ok, msg = tool_pc_mouse(
+                action=op,
+                x=step.get("x"),
+                y=step.get("y"),
+                to_x=step.get("to_x"),
+                to_y=step.get("to_y"),
+                direction=str(step.get("direction") or "down"),
+                amount=int(step.get("amount") or 5),
+                coord_space=str(step.get("coord_space") or "norm1000"),
+                capture_after=False,
+                ctx_state=ctx_state,
+            )
+        elif op in ("type", "key", "hotkey", "press"):
+            ok, msg = tool_pc_keyboard(
+                action=op,
+                text=str(step.get("text") or ""),
+                key=str(step.get("key") or ""),
+                press_enter=bool(step.get("press_enter", False)),
+                clear_first=bool(step.get("clear_first", False)),
+                capture_after=False,
+                ctx_state=ctx_state,
+            )
+        elif op in ("wait", "sleep", "pause"):
+            ms = max(30, min(5000, int(step.get("ms") or (float(step.get("seconds") or 0.25) * 1000))))
+            time.sleep(ms / 1000.0)
+            ok, msg = True, f"pause {ms}ms"
+        else:
+            ok, msg = False, f"opération inconnue ({op})"
+        done_log.append(f"{idx}. {'OK' if ok else 'ERR'} {clip(msg, 70)}")
+        if not ok:
+            if capture_after:
+                cap_ok, cap_msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
+                if cap_ok:
+                    done_log.append(cap_msg)
+            return False, "Séquence interrompue :\n" + "\n".join(done_log)
+        # Micro-délai inter-étape pour laisser l'UI absorber le focus
+        if idx < len(steps[:12]) and op not in ("wait", "sleep", "pause"):
+            time.sleep(0.06)
+
+    summary = f"Séquence ({len(done_log)} étapes) exécutée :\n" + "\n".join(done_log)
+    if capture_after:
+        time.sleep(0.24)
+        cap_ok, cap_msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
+        if cap_ok:
+            summary += "\n" + cap_msg
+    return True, summary
+
+
+def tool_agy_subagent(
+    task="",
+    cwd="",
+    model="",
+    effort="",
+    mode="auto",
+    conversation_id="",
+    timeout_s=180,
+    ctx_state=None,
+):
+    """Délègue une tâche autonome complète au CLI officiel `agy` (autorisé par antigravity.google/terms §6)
+    en mode headless `--output-format stream-json`, relaie la progression en direct et retourne le résultat structuré."""
+    prompt_txt = str(task or "").strip()
+    if not prompt_txt:
+        return False, "Tâche vide pour agy_subagent.", {}
+
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        return False, "Binaire officiel `agy` introuvable dans le PATH.", {}
+
+    work_dir = str(cwd or "") if (cwd and os.path.isdir(str(cwd))) else str(HOME)
+    eff_mode = str(mode or "auto").strip().lower()
+    if eff_mode not in ("auto", "accept-edits", "plan"):
+        eff_mode = "auto"
+    t_sec = max(25, min(300, int(timeout_s or 180)))
+
+    cmd = [agy_bin, "--output-format", "stream-json", "--mode", eff_mode, "--print-timeout", f"{t_sec}s"]
+    resolved_label = ""
+    if model or effort:
+        res_m = resolve_agent_model("agy", str(model or ""), str(effort or ""))
+        if res_m.get("ok") and res_m.get("slug"):
+            cmd.extend(["--model", res_m["slug"]])
+            resolved_label = res_m.get("display") or res_m["slug"]
+        elif effort:
+            norm_e = _normalize_effort(effort)
+            if norm_e:
+                cmd.extend(["--effort", norm_e])
+
+    conv_arg = str(conversation_id or "").strip()
+    if conv_arg:
+        cmd.extend(["-r", conv_arg])
+
+    cmd.extend(["-p", prompt_txt])
+
+    stream_on = bool(isinstance(ctx_state, dict) and ctx_state.get("stream"))
+    if stream_on:
+        m_hint = f" [{resolved_label}]" if resolved_label else ""
+        _emit_stream({"event": "status", "text": f"Sous-agent AGY{m_hint} en cours ({norm_project(work_dir)})…"})
+
+    env = _hypr_env()
+    conv_out = conv_arg
+    used_model = resolved_label
+    final_result = None
+    fallback_texts = []
+    err_lines = []
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=work_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+    except OSError as exc:
+        return False, f"Impossible de lancer `agy` : {clip(str(exc), 160)}", {}
+
+    assert proc.stdout is not None and proc.stderr is not None
+    hard_deadline = time.monotonic() + t_sec + 25.0
+    try:
+        for raw_line in proc.stdout:
+            if time.monotonic() > hard_deadline:
+                proc.terminate()
+                err_lines.append(f"Timeout dur ({t_sec}s) atteint")
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
+            if not line.startswith("{"):
+                if line.lower().startswith(("error:", "agy_error:")):
+                    err_lines.append(clip(line, 220))
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            etype = str(ev.get("event") or ev.get("type") or "").lower()
+            if ev.get("conversation_id"):
+                conv_out = str(ev["conversation_id"])
+            if etype == "init":
+                init_obj = ev.get("init") if isinstance(ev.get("init"), dict) else {}
+                if init_obj.get("model"):
+                    used_model = pretty_model(init_obj["model"]) or str(init_obj["model"])
+                if stream_on:
+                    _emit_stream({"event": "status", "text": f"AGY ({used_model or 'auto'}) connecté · {norm_project(work_dir)}…"})
+            elif etype in ("tool_use", "tool_call", "tool_start", "action"):
+                tname = ev.get("tool") or ev.get("name") or (ev.get("tool_call") or {}).get("name") or "outil"
+                if stream_on:
+                    _emit_stream({"event": "status", "text": f"AGY · {tool_label(tname, ev.get('input') or ev.get('args'))}…"})
+            elif etype in ("text", "message", "assistant", "delta"):
+                txt = ev.get("text") or ev.get("content") or ev.get("delta")
+                if isinstance(txt, str) and txt.strip():
+                    fallback_texts.append(txt.strip())
+            elif etype == "result":
+                res_obj = ev.get("result") if isinstance(ev.get("result"), dict) else ev
+                final_result = res_obj
+                if res_obj.get("conversation_id"):
+                    conv_out = str(res_obj["conversation_id"])
+        stderr_txt = proc.stderr.read().strip()
+        proc.wait(timeout=5)
+    except Exception as exc:  # noqa: BLE001
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return False, f"Erreur sous-agent AGY : {clip(str(exc), 180)}", {"conversation_id": conv_out, "cwd": work_dir}
+
+    if stderr_txt and not err_lines:
+        for sl in stderr_txt.splitlines():
+            if sl.strip().lower().startswith(("error", "agy_error")):
+                err_lines.append(clip(sl.strip(), 220))
+
+    meta = {
+        "kind": "agy",
+        "cwd": work_dir,
+        "conversation_id": conv_out,
+        "model": used_model,
+    }
+    if conv_out:
+        meta["agent_id"] = f"agy:{conv_out[:12]}"
+        if isinstance(ctx_state, dict):
+            ctx_state["last_agy_conv_id"] = conv_out
+
+    if isinstance(final_result, dict):
+        st = str(final_result.get("status") or "").upper()
+        resp_txt = str(final_result.get("response") or "").strip() or "\n".join(fallback_texts).strip()
+        err_txt = str(final_result.get("error") or "").strip()
+        dur = float(final_result.get("duration_seconds") or 0.0)
+        usage = final_result.get("usage") if isinstance(final_result.get("usage"), dict) else {}
+        toks = int(usage.get("total_tokens") or 0)
+        stats = []
+        if used_model:
+            stats.append(used_model)
+        if dur > 0:
+            stats.append(f"{dur:.1f}s")
+        if toks > 0:
+            stats.append(f"{toks} tok")
+        if conv_out:
+            stats.append(f"conv={conv_out}")
+        hdr = f"[AGY · {' | '.join(stats)}]" if stats else "[AGY]"
+        if st == "ERROR" or (err_txt and not resp_txt):
+            return False, f"{hdr} Échec : {clip(err_txt or '; '.join(err_lines) or 'erreur agy', 400)}", meta
+        return True, f"{hdr}\n{clip(resp_txt or 'Tâche terminée.', 2200)}", meta
+
+    joined_out = "\n".join(fallback_texts).strip()
+    if proc.returncode == 0 and joined_out:
+        return True, f"[AGY · {used_model or 'auto'} | conv={conv_out or '?'}]\n{clip(joined_out, 2200)}", meta
+    return False, f"Échec sous-agent AGY (code {proc.returncode}) : {clip('; '.join(err_lines) or stderr_txt or 'aucune sortie', 320)}", meta
 
 
 def _memory_file():
@@ -4415,6 +4636,43 @@ def _native_tool_declarations():
             },
         },
         {
+            "name": "pc_act",
+            "description": "EXÉCUTION RAPIDE EN LOT (à privilégier pour Computer Use temps réel) : enchaîne plusieurs actions GUI (click, double_click, right_click, move, drag, scroll, type, key, wait) en UN SEUL appel sans attente réseau intermédiaire, puis reprend une capture finale. Ex: cliquer un champ + taper texte + Entrée + capture en 1 tour.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "steps": {
+                        "type": "ARRAY",
+                        "description": "Liste ordonnée d'étapes (max 12) exécutées immédiatement à la suite",
+                        "items": {
+                            "type": "OBJECT",
+                            "properties": {
+                                "op": {
+                                    "type": "STRING",
+                                    "enum": ["click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll", "type", "key", "wait"],
+                                    "description": "Opération à exécuter",
+                                },
+                                "x": {"type": "NUMBER", "description": "X (0..1000)"},
+                                "y": {"type": "NUMBER", "description": "Y (0..1000)"},
+                                "to_x": {"type": "NUMBER", "description": "X d'arrivée (0..1000) pour drag"},
+                                "to_y": {"type": "NUMBER", "description": "Y d'arrivée (0..1000) pour drag"},
+                                "direction": {"type": "STRING", "enum": ["up", "down", "left", "right"]},
+                                "amount": {"type": "INTEGER"},
+                                "text": {"type": "STRING", "description": "Texte pour op='type'"},
+                                "key": {"type": "STRING", "description": "Touche ou raccourci pour op='key' (ex. 'enter', 'ctrl+a')"},
+                                "press_enter": {"type": "BOOLEAN"},
+                                "clear_first": {"type": "BOOLEAN"},
+                                "ms": {"type": "INTEGER", "description": "Durée en ms pour op='wait' (30..5000)"},
+                            },
+                            "required": ["op"],
+                        },
+                    },
+                    "capture_after": {"type": "BOOLEAN", "description": "true (défaut) pour reprendre une capture d'écran de vérification à la fin du lot"},
+                },
+                "required": ["steps"],
+            },
+        },
+        {
             "name": "pc_wait",
             "description": "Attend 0.2 à 10 secondes (chargement d'une application, page web ou réponse) puis prend automatiquement une capture d'écran si capture_after=true.",
             "parameters": {
@@ -4423,6 +4681,23 @@ def _native_tool_declarations():
                     "seconds": {"type": "NUMBER", "description": "Durée d'attente en secondes (0.2..10)"},
                     "capture_after": {"type": "BOOLEAN", "description": "true (défaut) pour capturer l'écran à la fin de l'attente"},
                 },
+            },
+        },
+        {
+            "name": "agy_subagent",
+            "description": "Délègue une mission complète et autonome au sous-agent officiel Antigravity CLI (`agy -p --output-format stream-json`, officiellement autorisé par antigravity.google/terms) dans un projet et RÉCUPÈRE son résultat structuré + `conversation_id` directement dans Agent OS (sans ouvrir de terminal). Idéal pour coder, auditer, déboguer, rechercher, analyser un repo, ou poursuivre une conversation via `conversation_id`.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "task": {"type": "STRING", "description": "Mission détaillée à confier au sous-agent AGY"},
+                    "cwd": {"type": "STRING", "description": "Chemin absolu du dossier projet cible"},
+                    "model": {"type": "STRING", "description": "Modèle AGY optionnel (ex. 'hydrogen', 'neon', 'carbon', 'claude-sonnet-5-5-medium', 'opus')"},
+                    "effort": {"type": "STRING", "description": "Niveau d'effort optionnel : 'low', 'medium', 'high', 'xhigh', 'max'"},
+                    "mode": {"type": "STRING", "enum": ["auto", "accept-edits", "plan"], "description": "Mode d'exécution : 'auto' (complet, défaut), 'accept-edits' (édition fichiers), 'plan' (lecture/analyse seule)"},
+                    "conversation_id": {"type": "STRING", "description": "ID de conversation AGY existante pour continuer le même fil (-r)"},
+                    "timeout_s": {"type": "INTEGER", "description": "Délai maximal en secondes (défaut: 180, max: 300)"},
+                },
+                "required": ["task"],
             },
         },
         {
@@ -4649,49 +4924,89 @@ def _prune_old_images(contents, keep=2):
         contents[ci]["parts"][pi] = {"text": "[Capture d'écran précédente remplacée par une capture plus récente]"}
 
 
-def call_gemini_tools(api_key, system_prompt, contents, tool_decls):
-    """Appel REST Gemini avec vrai Function Calling natif + vision multimodale (repli de modèles)."""
+_GEMINI_FAST_PROFILES = (
+    ("gemini-3-flash-preview", {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "minimal"}}),
+    ("gemini-2.5-flash-lite", {"temperature": 0.1}),
+    ("gemini-3.1-flash-lite", {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "minimal"}}),
+    ("gemini-2.5-flash", {"temperature": 0.1, "thinkingConfig": {"thinkingBudget": 0}}),
+)
+
+
+def call_gemini_tools(api_key, system_prompt, contents, tool_decls, ctx_state=None):
+    """Appel REST Gemini ultra-rapide (HTTP Keep-Alive persistant + Gemini 3 Flash minimal / 2.5 Flash-Lite)."""
     import http.client
 
-    models = ("gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite")
-    payload = {
+    profiles = list(_GEMINI_FAST_PROFILES)
+    pref = ctx_state.get("preferred_model") if isinstance(ctx_state, dict) else None
+    if pref:
+        profiles.sort(key=lambda item: 0 if item[0] == pref else 1)
+
+    base_payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "tools": [{"functionDeclarations": tool_decls}],
-        "generationConfig": {"temperature": 0.15},
     }
-    raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    has_images = b'"inlineData"' in raw_body
-    req_timeout = 40 if has_images else 24
+    has_images = any(
+        isinstance(p, dict) and "inlineData" in p
+        for msg in contents
+        for p in (msg.get("parts") or [])
+    )
+    req_timeout = 26 if has_images else 18
     last_err = "Gemini indisponible"
-    for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+
+    def _get_conn():
+        if isinstance(ctx_state, dict):
+            c = ctx_state.get("_http_conn")
+            if c is not None:
+                return c
+            c = http.client.HTTPSConnection("generativelanguage.googleapis.com", timeout=req_timeout)
+            ctx_state["_http_conn"] = c
+            return c
+        return http.client.HTTPSConnection("generativelanguage.googleapis.com", timeout=req_timeout)
+
+    def _reset_conn(c):
+        try:
+            c.close()
+        except OSError:
+            pass
+        if isinstance(ctx_state, dict):
+            ctx_state["_http_conn"] = None
+
+    for model, gen_cfg in profiles:
+        payload = {**base_payload, "generationConfig": gen_cfg}
+        raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        path = f"/v1beta/models/{model}:generateContent?key={api_key}"
         for attempt in range(2):
-            req = urllib.request.Request(
-                url,
-                data=raw_body,
-                headers={"Content-Type": "application/json", "Connection": "close"},
-            )
+            conn = _get_conn()
+            conn.timeout = req_timeout
             try:
-                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                cand = data["candidates"][0]
-                content = cand.get("content") or {"role": "model", "parts": []}
-                return content, None
-            except urllib.error.HTTPError as exc:
-                try:
-                    body = exc.read().decode("utf-8", errors="ignore")[:220]
-                except OSError:
-                    body = ""
-                last_err = f"HTTP {exc.code}: {body or exc.reason}"
-                if exc.code in (429, 500, 502, 503, 504) and attempt == 0:
-                    time.sleep(0.6)
-                    continue
+                conn.request(
+                    "POST",
+                    path,
+                    body=raw_body,
+                    headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+                )
+                resp = conn.getresponse()
+                resp_bytes = resp.read()
+                if resp.status == 200:
+                    data = json.loads(resp_bytes.decode("utf-8"))
+                    cand = data["candidates"][0]
+                    content = cand.get("content") or {"role": "model", "parts": []}
+                    if isinstance(ctx_state, dict):
+                        ctx_state["preferred_model"] = model
+                    if not isinstance(ctx_state, dict):
+                        _reset_conn(conn)
+                    return content, None
+                body = resp_bytes.decode("utf-8", errors="ignore")[:220]
+                last_err = f"HTTP {resp.status}: {body or resp.reason}"
+                if resp.status in (429, 500, 502, 503, 504):
+                    # Bascule immédiatement vers le modèle rapide suivant au lieu d'attendre
+                    break
                 break
-            except (urllib.error.URLError, http.client.HTTPException, OSError, KeyError, IndexError, ValueError, TimeoutError) as exc:
+            except (http.client.HTTPException, OSError, KeyError, IndexError, ValueError, TimeoutError) as exc:
                 last_err = str(exc)[:180]
+                _reset_conn(conn)
                 if attempt == 0:
-                    time.sleep(0.5)
                     continue
                 break
     return None, last_err
@@ -4702,6 +5017,32 @@ def _execute_commander_call(fname, args, ctx_state):
     args = args if isinstance(args, dict) else {}
     agents_by_id = ctx_state["agents_by_id"]
     default_cwd = ctx_state["default_cwd"]
+
+    if fname == "pc_act":
+        steps = args.get("steps") if isinstance(args.get("steps"), list) else []
+        ok, out = tool_pc_act(
+            steps=steps,
+            capture_after=bool(args.get("capture_after", True)),
+            ctx_state=ctx_state,
+        )
+        return ok, out, "pc_act", f"Lot GUI · {len(steps)} étape(s)"
+
+    if fname == "agy_subagent":
+        c = str(args.get("cwd") or default_cwd or str(HOME))
+        ok, out, meta = tool_agy_subagent(
+            task=str(args.get("task") or ""),
+            cwd=c,
+            model=str(args.get("model") or ""),
+            effort=str(args.get("effort") or ""),
+            mode=str(args.get("mode") or "auto"),
+            conversation_id=str(args.get("conversation_id") or ""),
+            timeout_s=int(args.get("timeout_s") or 180),
+            ctx_state=ctx_state,
+        )
+        if meta:
+            ctx_state["last_badge_meta"] = meta
+        m_lbl = f" [{meta['model']}]" if meta.get("model") else ""
+        return ok, out, "agy_subagent", f"AGY sous-agent{m_lbl} · {norm_project(c)}"
 
     if fname == "pc_screenshot":
         ok, out = tool_pc_screenshot(
@@ -4924,6 +5265,14 @@ def _emit_stream(obj):
 
 def _friendly_tool_start(fname, args):
     args = args if isinstance(args, dict) else {}
+    if fname == "pc_act":
+        steps = args.get("steps") if isinstance(args.get("steps"), list) else []
+        return f"Séquence GUI rapide ({len(steps)} étapes)…"
+    if fname == "agy_subagent":
+        c = norm_project(str(args.get("cwd") or ""))
+        m = str(args.get("model") or "")
+        tag = f" [{m}]" if m else ""
+        return f"Délégation au sous-agent AGY{tag} ({c})…"
     if fname == "pc_screenshot":
         return "Capture et analyse visuelle de l'écran…"
     if fname == "pc_mouse":
@@ -5036,31 +5385,30 @@ def commander(prompt, default_cwd="", stream=False):
     system = (
         "Tu es Katana AI, le Commandant IA omnipotent d'Agent OS sur Arch Linux / Hyprland.\n"
         "Tu as le contrôle COMPLET du PC et des agents :\n"
-        "1) Contrôle visuel complet du bureau (VRAI Computer Use) : voir et analyser l'écran réel (`pc_screenshot`, avec grille normalisée 0..1000 et zoom `region`), piloter le curseur et la souris (`pc_mouse` : clic, double-clic, triple-clic, clic droit, déplacer, glisser-déposer, scroll), contrôler le clavier (`pc_keyboard` : taper du texte avec accents FR/Unicode et dans les apps XWayland/Electron, touches, raccourcis, presse-papiers) et patienter (`pc_wait`). Agent OS se masque automatiquement dès que tu utilises `pc_screenshot`, `pc_mouse` ou `pc_keyboard`, puis revient à la fin.\n"
-        "2) Tous les agents IA (agy, antigravity, claude, codex, copilot, opencode, gemini, aider) : lancer, parler en direct, inspecter, focus, stopper, fermer, escouade, permissions.\n"
+        "1) Contrôle visuel TURBO du bureau (VRAI Computer Use temps réel) : voir l'écran réel (`pc_screenshot` avec grille 0..1000 et zoom `region`), exécuter des lots d'actions GUI en UN SEUL appel (`pc_act` : clic + saisie + Entrée + pause + capture d'un seul trait), souris (`pc_mouse`), clavier (`pc_keyboard` avec accents FR/XWayland) et attente (`pc_wait`). Agent OS se masque automatiquement dès que tu utilises `pc_*`, puis revient à la fin.\n"
+        "2) Sous-agent officiel Antigravity (`agy_subagent`) : officiellement autorisé par `antigravity.google/terms`, il délègue une vraie mission autonome complète au CLI `agy` (Gemini 4 Neon/Hydrogen/Carbon, Claude Opus/Sonnet 5.5, avec accès fichiers/terminal/web/MCP/navigateur) et te RENVOIE son résultat complet + `conversation_id` directement dans Agent OS (sans ouvrir de terminal). Utilise aussi la flotte d'agents (`agent_dispatch`, `agent_send`, `agent_set_model`, `agent_swarm`, etc.) quand l'utilisateur veut ouvrir ou piloter un agent interactif.\n"
         "3) Tout Hyprland et le shell Caelestia / Ano Shell : changer de bureau (`hypr_workspace`), gérer les fenêtres (`hypr_windows`), piloter les panneaux/réglages/verre/minuteur/focus (`shell_control`), réglages rapides (`system_control`), exécuter toute commande sûre (`run_shell`).\n"
         f"{extra_ano_line}"
         f"MÉMOIRE LONG TERME :\n{ano_mem or '(aucune entrée)'}\n\n"
         "RÈGLES IMPÉRATIVES :\n"
-        "- AGIS VRAIMENT via les outils mis à ta disposition. Ne prétends JAMAIS avoir fait une action (cliqué, ouvert un dossier, envoyé un message…) sans l'avoir réellement exécutée ET vérifiée.\n"
-        "- PROTOCOLE COMPUTER USE (pour piloter toute application graphique — Antigravity App, Chrome, navigateur, paramètres, lecteur, bouton, champ texte, etc.) :\n"
+        "- AGIS VRAIMENT via les outils mis à ta disposition. Ne prétends JAMAIS avoir fait une action sans l'avoir réellement exécutée ET vérifiée.\n"
+        "- QUAND DÉLÉGUER À `agy_subagent` (prioritaire sur le clic manuel quand l'objectif est une vraie tâche agent) :\n"
+        "  • Pour toute mission de code, audit, correction de bug, création de fonctionnalité, analyse de projet, recherche approfondie ou tâche multi-étapes confiée à Antigravity/AGY : appelle `agy_subagent(task=..., cwd=..., model=..., mode=...)` pour confier la tâche à `agy` et rapporter directement le résultat dans Agent OS.\n"
+        "  • Si l'utilisateur veut continuer la même discussion AGY, réutilise le `conversation_id` retourné.\n"
+        "  • En revanche, si l'utilisateur demande explicitement d'ouvrir un terminal interactif (`« ouvre agy dans kitty »`), utilise `agent_dispatch(kind='agy', ...)`.\n"
+        "- PROTOCOLE COMPUTER USE RAPIDE (pour piloter toute application graphique — Antigravity App, Chrome, Spotify, paramètres, bouton, champ texte) :\n"
         "  1. Focus ou ouvre la fenêtre cible (`hypr_windows(action='focus', target=...)`, `system_control(action='open_app', ...)`, ou `agent_dispatch`).\n"
-        "  2. Appelle `pc_screenshot(grid=true)` pour VOIR l'écran réel avant de cliquer. Les coordonnées sont en repère normalisé 0..1000 (X de 0 à 1000 gauche→droite, Y de 0 à 1000 haut→bas).\n"
-        "  3. Lis attentivement la grille cyan 0..1000 sur l'image. Si un bouton ou champ est petit ou ambigu, appelle `pc_screenshot(region='x1,y1,x2,y2')` pour zoomer dessus (les graduations restent en coordonnées globales 0..1000).\n"
-        "  4. Exécute `pc_mouse(action='click', x=..., y=..., capture_after=true)` pour cliquer précisément au centre de l'élément, puis `pc_keyboard(action='type', text=..., press_enter=true, capture_after=true)` pour écrire et valider.\n"
-        "  5. VÉRIFIE toujours sur la capture retournée que l'état de l'interface a réellement changé (bon dossier ouvert, texte apparu, message envoyé). Si le clic est tombé à côté, ajuste (x, y) et réessaie.\n"
+        "  2. Appelle `pc_screenshot(grid=true)` pour VOIR l'écran réel (repère 0..1000 : X gauche→droite, Y haut→bas).\n"
+        "  3. PRIVILÉGIE `pc_act(steps=[...], capture_after=true)` pour regrouper en UN SEUL tour toutes les actions évidentes (ex: cliquer un dossier + pause 200ms + cliquer le champ texte + taper le message avec `press_enter=true`), au lieu de faire 1 appel par clic !\n"
+        "  4. Si un élément est minuscule ou ambigu, appelle `pc_screenshot(region='x1,y1,x2,y2')` pour zoomer dessus (graduations en coordonnées globales 0..1000).\n"
+        "  5. VÉRIFIE sur la capture finale que l'interface a réellement changé. Si un clic est tombé à côté, corrige (x, y) et réessaie.\n"
         "- ANTIGRAVITY APP (fenêtre graphique Electron) :\n"
-        "  • Si l'utilisateur demande d'ouvrir Antigravity App et d'y entrer dans un projet/dossier ou d'envoyer un message : si elle est déjà dans `windows`, fais `hypr_windows(action='focus', target='antigravity')` (sinon `agent_dispatch(kind='antigravity')` + `pc_wait(seconds=2.5, capture_after=true)`), puis utilise `pc_screenshot` + `pc_mouse` + `pc_keyboard` pour cliquer sur le projet (barre latérale gauche ou sélecteur de projet en bas du champ de saisie), cliquer sur le champ « Ask anything… », saisir le message avec `press_enter=true` et vérifier sur la capture finale.\n"
-        "- Pour CHANGER LE MODÈLE ou L'EFFORT d'un agent CLI (`agy`, `claude`, `codex`, `copilot`, `opencode`), appelle TOUJOURS `agent_set_model(model=..., effort=..., agent_id=..., kind=...)`.\n"
-        "  • N'envoie JAMAIS `/set model` ni `/set effort` via `agent_send` : ces commandes N'EXISTENT PAS. Sur AGY CLI, la vraie commande est `/model <Nom Exact>` (gérée et vérifiée par `agent_set_model`).\n"
-        "  • Pour Antigravity App (GUI), si `agent_set_model` indique que c'est une app graphique, enchaîne avec `pc_screenshot` + `pc_mouse` sur le sélecteur de modèle en bas de la fenêtre Antigravity pour le changer réellement.\n"
-        "  • Pour connaître les modèles exacts disponibles avant de répondre, appelle `agent_list_models`.\n"
+        "  • Si l'utilisateur demande explicitement d'interagir dans la fenêtre graphique Antigravity App (cliquer dans un dossier, taper un message à l'écran, changer un menu) : si elle est déjà dans `windows`, fais `hypr_windows(action='focus', target='antigravity')` (sinon `agent_dispatch(kind='antigravity')` + `pc_wait(seconds=2.5, capture_after=true)`), puis `pc_screenshot` → `pc_act` pour cliquer le projet, le champ « Ask anything… », saisir le message avec `press_enter=true` et vérifier.\n"
+        "- Pour CHANGER LE MODÈLE ou L'EFFORT d'un agent CLI (`agy`, `claude`, `codex`, `copilot`, `opencode`), appelle TOUJOURS `agent_set_model(model=..., effort=..., agent_id=..., kind=...)` (jamais `/set model` via `agent_send`). Pour Antigravity App (GUI), si `agent_set_model` indique que c'est une app graphique, enchaîne avec `pc_screenshot` + `pc_act`/`pc_mouse` sur le sélecteur de modèle en bas de la fenêtre.\n"
         "- Pour changer de bureau (« va sur le bureau 2 », « bureau suivant »), appelle TOUJOURS `hypr_workspace(action='switch', workspace='2')`.\n"
-        "- Pour déplacer/fermer/focus une fenêtre, appelle `hypr_windows`. Pour organiser tous les bureaux, `hypr_windows(action='organize')` ou `hypr_orchestrator`.\n"
-        "- Pour connaître l'état réel du PC (volume, batterie, Wi-Fi, Bluetooth, audio, luminosité, RAM), appelle `system_state` ou `system_control(action='state')`.\n"
-        "- Si un outil échoue (`ok: false`), analyse l'erreur et essaie immédiatement une approche alternative fiable (`pc_screenshot`/`pc_mouse`/`pc_keyboard`, `hypr_workspace`, `hypr_windows`, `system_control`, `run_shell`) avant de répondre.\n"
+        "- Pour déplacer/fermer/focus une fenêtre, appelle `hypr_windows`. Pour l'état réel du PC, `system_state` ou `system_control(action='state')`.\n"
+        "- Si un outil échoue (`ok: false`), analyse l'erreur et essaie immédiatement une approche alternative fiable avant de répondre.\n"
         "- Simple lancement d'agent CLI sans tâche (« ouvre codex ») → `agent_dispatch` avec `prompt=''` (CHAÎNE VIDE).\n"
-        "- Utilise l'historique pour résoudre les pronoms (« ferme-le », « renvoie-le sur le bureau 2 »).\n"
         "- Réponds en français, court, clair et 100 % factuel d'après ce que tu as réellement exécuté et observé."
     )
 
@@ -5085,6 +5433,9 @@ def commander(prompt, default_cwd="", stream=False):
         "overlay_hidden": False,
         "keep_overlay_closed": False,
         "pending_images": [],
+        "preferred_model": None,
+        "_http_conn": None,
+        "last_badge_meta": None,
     }
     executed = []
     reply = ""
@@ -5097,7 +5448,7 @@ def commander(prompt, default_cwd="", stream=False):
                 break
             if stream:
                 _emit_stream({"event": "status", "text": "Réflexion Katana AI…" if _round == 0 else "Analyse visuelle & étape suivante…"})
-            model_content, err = call_gemini_tools(api_key, system, contents, tool_decls)
+            model_content, err = call_gemini_tools(api_key, system, contents, tool_decls, ctx_state=ctx_state)
             if not model_content:
                 if executed:
                     reply = f"Actions exécutées, mais synthèse interrompue ({err})."
@@ -5123,22 +5474,29 @@ def commander(prompt, default_cwd="", stream=False):
             for fc in fcalls[:8]:
                 fname = str(fc.get("name") or "")
                 fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                if fname == "agy_subagent":
+                    # Laisse le temps au sous-agent AGY de finir sa tâche autonome (jusqu'à 5 min)
+                    deadline = max(deadline, time.monotonic() + max(180.0, float(fargs.get("timeout_s") or 180) + 35.0))
                 if stream:
                     _emit_stream({"event": "tool_start", "name": fname, "label": _friendly_tool_start(fname, fargs)})
+                ctx_state["last_badge_meta"] = None
                 try:
                     ok, out, btype, blabel = _execute_commander_call(fname, fargs, ctx_state)
                 except SystemExit:
                     ok, out, btype, blabel = False, f"Échec {fname}", fname, f"Échec {fname}"
                 except Exception as exc:  # noqa: BLE001
                     ok, out, btype, blabel = False, clip(str(exc), 220), fname, f"Erreur {fname}"
-                badge = {"type": btype, "ok": bool(ok), "label": blabel, **_extract_badge_meta(fname, fargs)}
+                dyn_meta = ctx_state.pop("last_badge_meta", None) or {}
+                badge_meta = {**_extract_badge_meta(fname, fargs), **{k: v for k, v in dyn_meta.items() if k in ("agent_id", "kind", "cwd") and v}}
+                badge = {"type": btype, "ok": bool(ok), "label": blabel, **badge_meta}
                 executed.append(badge)
                 if stream:
                     _emit_stream({"event": "tool_done", **badge})
+                resp_cap = 2600 if fname == "agy_subagent" else 1400
                 resp_parts.append({
                     "functionResponse": {
                         "name": fname,
-                        "response": {"ok": bool(ok), "result": clip(out, 1400)},
+                        "response": {"ok": bool(ok), "result": clip(out, resp_cap)},
                     }
                 })
 
@@ -5155,12 +5513,18 @@ def commander(prompt, default_cwd="", stream=False):
                     })
                 resp_parts.append({
                     "text": (
-                        "Voici la capture d'écran actuelle. Les coordonnées sont en repère normalisé 0..1000 "
-                        "(X gauche→droite, Y haut→bas, repères cyan en bordure). Analyse l'image avant la prochaine action."
+                        "Voici la capture d'écran actuelle (repère normalisé 0..1000, X gauche→droite, Y haut→bas, repères cyan). "
+                        "Utilise pc_act pour enchaîner clic + saisie + Entrée en un seul appel rapide."
                     )
                 })
             contents.append({"role": "user", "parts": resp_parts})
     finally:
+        conn = ctx_state.get("_http_conn")
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
         _restore_agentos_overlay(ctx_state)
 
     if not reply:
