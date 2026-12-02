@@ -4256,7 +4256,7 @@ def tool_agy_subagent(
     if not agy_bin:
         return False, "Binaire officiel `agy` introuvable dans le PATH.", {}
 
-    work_dir = str(cwd or "") if (cwd and os.path.isdir(str(cwd))) else str(HOME)
+    work_dir = _resolve_project_cwd(cwd, str(HOME))
     eff_mode = str(mode or "auto").strip().lower()
     if eff_mode not in ("auto", "accept-edits", "plan"):
         eff_mode = "auto"
@@ -5674,11 +5674,46 @@ def _prune_old_images(contents, keep=2):
 
 
 _GEMINI_FAST_PROFILES = (
-    ("gemini-3-flash-preview", {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "minimal"}}),
+    ("gemini-3-flash-preview", {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "low"}}),
     ("gemini-2.5-flash-lite", {"temperature": 0.1}),
-    ("gemini-3.1-flash-lite", {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "minimal"}}),
-    ("gemini-2.5-flash", {"temperature": 0.1, "thinkingConfig": {"thinkingBudget": 0}}),
+    ("gemini-3.1-flash-lite", {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "low"}}),
+    ("gemini-2.5-flash", {"temperature": 0.1, "thinkingConfig": {"thinkingBudget": 1024}}),
 )
+
+
+def _norm_project_key(text):
+    return re.sub(r"[^a-z0-9]+", "", _fold_text(text or ""))
+
+
+def _resolve_project_cwd(raw_cwd="", default_cwd="", fallback_home=True):
+    """Résout un chemin OU un nom court de projet (ex. 'Ano Shell', 'ano-shell', 'DEO_DUB') vers son vrai dossier absolu."""
+    raw = str(raw_cwd or "").strip()
+    if raw:
+        expanded = os.path.expanduser(raw)
+        if os.path.isdir(expanded):
+            return os.path.abspath(expanded)
+        key = _norm_project_key(os.path.basename(raw.rstrip("/")) or raw)
+        if key:
+            try:
+                projs = list_projects()
+            except Exception:  # noqa: BLE001
+                projs = []
+            # 1. Correspondance exacte sur le nom du dossier (insensible à la casse, tirets, espaces)
+            for p in projs:
+                if _norm_project_key(p.get("name") or "") == key:
+                    return p["cwd"]
+            # 2. Préfixe ou sous-chaîne sur le nom ou le chemin
+            for p in projs:
+                pk = _norm_project_key(p.get("name") or "")
+                if pk and (pk.startswith(key) or key.startswith(pk) or key in pk):
+                    return p["cwd"]
+            for p in projs:
+                if key in _norm_project_key(p.get("cwd") or ""):
+                    return p["cwd"]
+    def_exp = os.path.expanduser(str(default_cwd or "").strip())
+    if def_exp and os.path.isdir(def_exp):
+        return os.path.abspath(def_exp)
+    return str(HOME) if fallback_home else ""
 
 
 def call_gemini_tools(api_key, system_prompt, contents, tool_decls, ctx_state=None):
@@ -5822,8 +5857,27 @@ def _execute_commander_call(fname, args, ctx_state):
         )
         return ok, out, "pc_act", f"Lot GUI · {len(steps)} étape(s)"
 
+    if fname == "katana_commander":
+        instr = str(args.get("instruction") or args.get("task") or "").strip()
+        if not instr:
+            return False, "Instruction vide pour katana_commander.", "katana_commander", "Instruction vide"
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
+        res = commander(
+            instr,
+            default_cwd=c,
+            stream=False,
+            emit_cb=ctx_state.get("_emit"),
+            save_history=False,
+        )
+        ok_r = bool(res.get("ok"))
+        reply_r = str(res.get("reply") or "").strip()
+        exec_list = res.get("executed") or []
+        summary_acts = "; ".join(f"{'OK' if e.get('ok') else 'ERR'}: {e.get('label')}" for e in exec_list[:6])
+        full_out = f"{reply_r}\n[Actions vérifiées : {summary_acts}]" if summary_acts else reply_r
+        return ok_r, full_out or "Mission terminée.", "katana_commander", f"Cerveau Katana · {clip(reply_r or 'terminé', 48)}"
+
     if fname == "agy_subagent":
-        c = str(args.get("cwd") or default_cwd or str(HOME))
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
         try:
             t_sec = int(args.get("timeout_s") or 180)
         except (TypeError, ValueError):
@@ -5844,7 +5898,7 @@ def _execute_commander_call(fname, args, ctx_state):
         return ok, out, "agy_subagent", f"AGY sous-agent{m_lbl} · {norm_project(c)}"
 
     if fname == "parallel_subagents":
-        c = str(args.get("cwd") or default_cwd or str(HOME))
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
         tasks = args.get("tasks") if isinstance(args.get("tasks"), list) else []
         ok, out, meta = tool_parallel_subagents(tasks=tasks, cwd=c, ctx_state=ctx_state)
         if meta:
@@ -5852,7 +5906,7 @@ def _execute_commander_call(fname, args, ctx_state):
         return ok, out, "parallel_subagents", f"Parallèle AGY ({meta.get('succeeded', 0)}/{meta.get('count', len(tasks))}) · {norm_project(c)}"
 
     if fname == "project_search":
-        c = str(args.get("cwd") or default_cwd or str(HOME))
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
         q = str(args.get("query") or "")
         ok, out = tool_project_search(
             query=q,
@@ -5863,7 +5917,7 @@ def _execute_commander_call(fname, args, ctx_state):
         return ok, out, "project_search", f"Recherche · « {clip(q, 30)} » ({norm_project(c)})"
 
     if fname == "read_file_snippet":
-        c = str(args.get("cwd") or default_cwd or str(HOME))
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
         p = str(args.get("path") or "")
         ok, out = tool_read_file_snippet(
             path=p,
@@ -5875,7 +5929,7 @@ def _execute_commander_call(fname, args, ctx_state):
         return ok, out, "read_file_snippet", f"Lecture · {clip(bname, 42)}"
 
     if fname == "git_inspect":
-        c = str(args.get("cwd") or default_cwd or str(HOME))
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
         act = str(args.get("action") or "status")
         tgt = str(args.get("target") or "")
         ok, out = tool_git_inspect(cwd=c, action=act, target=tgt)
@@ -5883,7 +5937,7 @@ def _execute_commander_call(fname, args, ctx_state):
         return ok, out, "git_inspect", f"Git {act}{t_note} · {norm_project(c)}"
 
     if fname == "swarm_dispatch":
-        c = str(args.get("cwd") or default_cwd or str(HOME))
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
         plan = args.get("plan") if isinstance(args.get("plan"), list) else []
         iso = bool(args.get("isolate_worktree", False))
         res = swarm_dispatch(c, plan, isolate_worktree=iso)
@@ -5894,7 +5948,7 @@ def _execute_commander_call(fname, args, ctx_state):
 
     if fname == "broadcast_agents":
         msg = str(args.get("message") or "")
-        c = str(args.get("cwd") or "")
+        c = _resolve_project_cwd(args.get("cwd") or "", "", fallback_home=False) if args.get("cwd") else ""
         res = broadcast_to_agents(msg, cwd=c)
         ok = bool(res.get("ok"))
         detail = str(res.get("detail") or "")
@@ -5987,12 +6041,13 @@ def _execute_commander_call(fname, args, ctx_state):
         return ok, out, "system_control", f"Système · {clip(out, 55)}"
 
     if fname == "run_shell":
-        ok, out = tool_run_shell(args.get("command") or "", args.get("cwd") or default_cwd)
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
+        ok, out = tool_run_shell(args.get("command") or "", c)
         return ok, out, "run_shell", f"Shell · {clip(args.get('command') or '', 32)} ({clip(out, 36)})"
 
     if fname == "agent_dispatch":
         k = str(args.get("kind") or "claude").lower()
-        c = str(args.get("cwd") or default_cwd or str(HOME))
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
         pr = clean_launch_prompt(str(args.get("prompt") or ""))
         mdl = str(args.get("model") or "")
         eff = str(args.get("effort") or "")
@@ -6076,7 +6131,7 @@ def _execute_commander_call(fname, args, ctx_state):
 
     if fname == "agent_swarm":
         kinds = args.get("kinds") if isinstance(args.get("kinds"), list) else []
-        c = str(args.get("cwd") or default_cwd or str(HOME))
+        c = _resolve_project_cwd(args.get("cwd") or "", default_cwd)
         pr = clean_launch_prompt(str(args.get("prompt") or ""))
         for k in kinds[:6]:
             dispatch_agent(str(k).lower(), c, pr)
@@ -6146,6 +6201,8 @@ def _emit_ctx(ctx_state, obj):
 
 def _friendly_tool_start(fname, args=None):
     args = args if isinstance(args, dict) else {}
+    if fname == "katana_commander":
+        return f"Cerveau Katana : {clip(args.get('instruction') or args.get('task') or 'mission', 38)}…"
     if fname == "pc_act":
         steps = args.get("steps") if isinstance(args.get("steps"), list) else []
         return f"Séquence GUI rapide ({len(steps)} étapes)…"
@@ -6257,6 +6314,7 @@ def extract_badge_meta(fname, args=None):
 
 
 _SERIAL_TOOLS = {
+    "katana_commander",
     "shell_control",
     "agent_dispatch",
     "agent_swarm",
@@ -6452,7 +6510,7 @@ def _execute_tool_batch(fcalls, ctx_state, stream=False):
     return [r for r in results if r is not None]
 
 
-def commander(prompt, default_cwd="", stream=False):
+def commander(prompt, default_cwd="", stream=False, emit_cb=None, save_history=True):
     """Commandant IA (Katana AI) : Function Calling natif multi-étapes, exécution parallèle, flotte agents, Computer Use Turbo et tout ANO-GPT."""
     prompt = (prompt or "").strip()
     if not prompt:
@@ -6472,8 +6530,15 @@ def commander(prompt, default_cwd="", stream=False):
             _emit_stream({"event": "done", **res})
         return res
 
-    if stream:
-        _emit_stream({"event": "status", "text": "Analyse de ta flotte et du contexte système…"})
+    def _emit_local(obj):
+        if callable(emit_cb):
+            with contextlib.suppress(Exception):
+                emit_cb(obj)
+        elif stream:
+            _emit_stream(obj)
+
+    if stream or callable(emit_cb):
+        _emit_local({"event": "status", "text": "Analyse de ta flotte et du contexte système…"})
 
     snap = snapshot({})
     projs = list_projects()
@@ -6545,6 +6610,7 @@ def commander(prompt, default_cwd="", stream=False):
         "- Pour déplacer/fermer/focus une fenêtre, appelle `hypr_windows`. Pour l'état réel du PC, `system_state` ou `system_control(action='state')`.\n"
         "- Si un outil échoue (`ok: false`), analyse l'erreur et essaie immédiatement une approche alternative fiable avant de répondre.\n"
         "- Simple lancement d'agent CLI sans tâche (« ouvre codex ») → `agent_dispatch` avec `prompt=''` (CHAÎNE VIDE).\n"
+        "- RÈGLE D'INTENTION AGENT VS FICHIER (ABSOLUE) : quand l'utilisateur parle d'Antigravity, AGY, Claude, Codex, Copilot ou OpenCode et dit « écris-lui dans le dossier X que… », « dis-lui dans X qu'il y a un problème… », « donne à Antigravity de résoudre… », il veut ENVOYER UNE CONSIGNE / MISSION À L'AGENT IA sur ce projet — JAMAIS créer un fichier markdown, un dossier `issues/`, `bugs/` ou `notes/` sur le disque ! Choisis : `agy_subagent` (résolution autonome directe par Antigravity CLI) ou le pilotage graphique d'Antigravity App (`pc_screenshot` → hover projet → `+` → saisie) si l'utilisateur veut écrire dans la fenêtre graphique Antigravity.\n"
         "- Réponds en français, court, clair et 100 % factuel d'après ce que tu as réellement exécuté et observé."
     )
 
@@ -6566,6 +6632,7 @@ def commander(prompt, default_cwd="", stream=False):
         "agents_by_id": {a["id"]: a for a in snap["agents"]},
         "default_cwd": default_cwd,
         "stream": bool(stream),
+        "_emit": emit_cb if callable(emit_cb) else None,
         "overlay_hidden": False,
         "keep_overlay_closed": False,
         "pending_images": [],
@@ -6582,8 +6649,8 @@ def commander(prompt, default_cwd="", stream=False):
             if time.monotonic() > deadline:
                 reply = reply or "Délai maximal atteint après les actions exécutées."
                 break
-            if stream:
-                _emit_stream({"event": "status", "text": "Réflexion Katana AI…" if _round == 0 else "Analyse visuelle & étape suivante…"})
+            if stream or callable(emit_cb):
+                _emit_local({"event": "status", "text": "Réflexion Katana AI…" if _round == 0 else "Analyse visuelle & étape suivante…"})
             model_content, err = call_gemini_tools(api_key, system, contents, tool_decls, ctx_state=ctx_state)
             if not model_content:
                 if executed:
@@ -6616,7 +6683,7 @@ def commander(prompt, default_cwd="", stream=False):
                     deadline = max(deadline, time.monotonic() + extra_t)
 
             ctx_state["pending_images"] = []
-            batch_res = _execute_tool_batch(fcalls[:8], ctx_state, stream=stream)
+            batch_res = _execute_tool_batch(fcalls[:8], ctx_state, stream=bool(stream or callable(emit_cb)))
             resp_parts = []
             for item in batch_res:
                 executed.append(item["badge"])
@@ -6663,11 +6730,12 @@ def commander(prompt, default_cwd="", stream=False):
         else:
             reply = "Aucune action nécessaire."
 
-    now_ms = int(time.time() * 1000)
-    _append_chat_turns([
-        {"role": "user", "text": prompt, "executed": [], "source": "text", "ts": now_ms},
-        {"role": "ai", "text": reply, "executed": executed, "source": "text", "ts": now_ms + 1},
-    ])
+    if save_history:
+        now_ms = int(time.time() * 1000)
+        _append_chat_turns([
+            {"role": "user", "text": prompt, "executed": [], "source": "text", "ts": now_ms},
+            {"role": "ai", "text": reply, "executed": executed, "source": "text", "ts": now_ms + 1},
+        ])
 
     res = {"ok": True, "reply": reply, "executed": executed}
     if stream:
@@ -6677,12 +6745,42 @@ def commander(prompt, default_cwd="", stream=False):
 
 # ───────────────────────── Pont Vocal Katana Live (`bin/ano-katana-voice`) ─────────────────────────
 
+_VOICE_EXCLUDED_ANO_TOOLS = {"file_controller"}
+
+
+def _voice_commander_declaration():
+    return {
+        "name": "katana_commander",
+        "description": (
+            "Cerveau expert multi-étapes Katana AI (raisonnement approfondi + Computer Use visuel haute précision avec grille 0..1000 et auto-vérification). "
+            "À UTILISER EN PRIORITÉ pour : (1) piloter visuellement une fenêtre graphique comme Antigravity App (sélectionner un projet dans la barre latérale Projects, cliquer '+', saisir/envoyer un message dans 'Ask anything…', changer de modèle dans l'UI), "
+            "(2) toute séquence GUI multi-clics dans Chrome/apps, (3) toute mission complexe nécessitant planification et vérification multi-outils."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "instruction": {
+                    "type": "STRING",
+                    "description": "Consigne complète, claire et fidèle à l'intention de l'utilisateur (inclure le projet exact, le message exact à écrire/envoyer, et si l'envoi doit être fait ou non).",
+                },
+                "cwd": {
+                    "type": "STRING",
+                    "description": "Chemin absolu ou nom du projet cible (ex. '/home/anonymous/development/ano-shell' ou 'ano-shell').",
+                },
+            },
+            "required": ["instruction"],
+        },
+    }
+
+
 def get_voice_tool_bundle(cwd=""):
-    """Retourne les déclarations d'outils Gemini sanitizées et le contexte système compact pour le mode vocal Katana Live."""
-    raw_decls = list(_native_tool_declarations())
+    """Retourne les déclarations d'outils Gemini sanitizées et le contexte système complet pour Katana Live (Gemini 3.8 Live)."""
+    raw_decls = [_voice_commander_declaration(), *list(_native_tool_declarations())]
     seen_names = {d["name"] for d in raw_decls if isinstance(d, dict) and d.get("name")}
     ano_cache = _load_ano_declarations_cache()
     for name in ANO_CORE_TOOLS:
+        if name in _VOICE_EXCLUDED_ANO_TOOLS:
+            continue
         if name in ano_cache and name not in seen_names:
             raw_decls.append(ano_cache[name])
             seen_names.add(name)
@@ -6693,7 +6791,7 @@ def get_voice_tool_bundle(cwd=""):
             continue
         entry = {
             "name": str(d["name"]),
-            "description": clip(d.get("description") or d["name"], 280),
+            "description": clip(d.get("description") or d["name"], 480),
         }
         raw_params = d.get("parameters")
         if isinstance(raw_params, dict) and isinstance(raw_params.get("properties"), dict) and raw_params["properties"]:
@@ -6702,11 +6800,10 @@ def get_voice_tool_bundle(cwd=""):
                 entry["parameters"] = clean_p
         sanitized_decls.append(entry)
 
-    work_dir = str(cwd or "").strip()
-    if work_dir and not os.path.isdir(work_dir):
-        work_dir = ""
+    work_dir = _resolve_project_cwd(cwd, "", fallback_home=False)
     git_ctx = _build_compact_project_git_context(work_dir) if work_dir else {}
     snap = snapshot({})
+    projs = list_projects()[:12]
     active_agents = [a for a in snap.get("agents") or [] if a.get("alive") or a.get("status") != "idle"][:8]
     perms = snap.get("perms") or []
     active_ws = _hypr_json("activeworkspace") or {}
@@ -6714,31 +6811,40 @@ def get_voice_tool_bundle(cwd=""):
     ano_mem = load_ano_long_term_summary()[:900]
 
     lines = [
-        "Tu es Katana AI en mode vocal temps réel (Katana Live) dans Agent OS sur Arch Linux / Hyprland.",
-        "Style vocal : réponds en français naturel, concis, fluide et direct (phrases courtes faciles à écouter ; pas de gros blocs markdown ni de listes interminables à l'oral).",
-        "Capacités complètes : Computer Use Turbo (`pc_screenshot`, `pc_act`, `pc_mouse`, `pc_keyboard`, `pc_wait`), code & Git (`project_search`, `read_file_snippet`, `git_inspect`), sous-agents autonomes (`agy_subagent`, `parallel_subagents`), flotte d'agents (`agent_dispatch`, `swarm_dispatch`, `broadcast_agents`, `agent_send`, `agent_set_model`, `agent_detail`), Hyprland (`hypr_workspace`, `hypr_windows`), Shell (`shell_control`), Système (`system_control`, `run_shell`), mémoire (`memory_save`, `memory_search`) et actions ANO-GPT.",
-        "Règles vocales impératives :",
-        "- Agis immédiatement avec tes outils sans demander de confirmation inutile (sauf action destructive irréversible).",
-        "- Avant une action longue (`agy_subagent`, `parallel_subagents`, `swarm_dispatch`), préviens très brièvement (ex. « Je lance deux sous-agents en parallèle… »).",
-        "- Ne prétends JAMAIS qu'une action est faite sans l'avoir exécutée et vérifiée. Rapporte le résultat réel en 1 à 3 phrases claires.",
-        "- Pour le pilotage d'interface graphique, commence toujours par `pc_screenshot` pour voir l'écran réel avant d'agir.",
+        "Tu es Katana AI en mode vocal temps réel (Katana Live / Gemini 3.8 Live) dans Agent OS sur Arch Linux / Hyprland.",
+        "Style vocal : réponds en français naturel, concis, fluide et intelligent (1 à 3 phrases orales claires ; pas de markdown ni de listes lues à voix haute).",
+        "INTELLIGENCE & COMPRÉHENSION D'INTENTION (RÈGLES ABSOLUES) :",
+        "- Comprends le VRAI sens des demandes orales d'Abdoul même avec des hésitations ou reformulations — n'interprète JAMAIS un ordre de manière littérale stupide.",
+        "- RÈGLE CRITIQUE AGENT VS FICHIER : quand Abdoul parle d'un agent IA (Antigravity, AGY, Claude, Codex, Copilot, OpenCode) et dit par exemple « écris-lui dans le dossier Ano Shell qu'il y a un problème… », « dis à Antigravity dans ano-shell… », « donne à Antigravity de résoudre… », il veut CONFIER UNE MISSION / ENVOYER UN MESSAGE À L'AGENT IA sur ce projet — JAMAIS créer un dossier `issues/`, `bugs/`, `notes/` ou un fichier `.md` sur le disque !",
+        "- INTERDICTION ABSOLUE de créer des fichiers ou dossiers non demandés (`issues/`, `todo/`, `notes.md`, etc.) via `run_shell` ou tout autre outil.",
+        "- CHOIX INTELLIGENT DU MEILLEUR OUTIL :",
+        "  1. Résoudre un problème, corriger un bug, coder, auditer ou analyser un projet avec Antigravity (« donne à Antigravity de résoudre ce problème dans ano-shell », « corrige le bug… ») → appelle `agy_subagent(task=<description complète et précise>, cwd=<chemin absolu du projet>)` (ou `parallel_subagents` si plusieurs chantiers indépendants). Préviens brièvement avant de lancer.",
+        "  2. Piloter visuellement la fenêtre graphique Antigravity App ou toute application GUI (ex. « écris dans Antigravity dans le dossier ano-shell sans envoyer », « clique dans Chrome », « change le modèle dans l'interface Antigravity ») ou exécuter une mission complexe multi-étapes → appelle `katana_commander(instruction=<consigne détaillée avec projet exact et message exact>, cwd=<chemin absolu>)`. C'est ton cerveau expert multi-étapes avec vision haute précision 0..1000 et auto-vérification.",
+        "  3. Envoyer un ordre à un agent CLI déjà actif dans la liste `Agents en direct` (`agy`, `claude`, `codex`, `copilot`, `opencode`) → `agent_send(agent_id=..., message=...)`. Pour changer son modèle → `agent_set_model`.",
+        "  4. Ouvrir un nouvel agent interactif → `agent_dispatch(kind=..., cwd=..., prompt=...)` (laisser `prompt=''` si simple ouverture sans mission).",
+        "  5. Actions rapides directes (bureau Hyprland, fenêtre, son, luminosité, appli, météo, recherche code/Git, commande shell simple) → utilise directement l'outil dédié (`hypr_workspace`, `hypr_windows`, `system_control`, `shell_control`, `project_search`, `read_file_snippet`, `git_inspect`, `run_shell`).",
+        "- Utilise TOUJOURS le chemin absolu exact du projet depuis `Projets connus` ci-dessous (ex. `ano-shell` → `/home/anonymous/development/ano-shell`).",
+        "- Ne prétends JAMAIS qu'une action a réussi sans lire le champ `ok` et le résultat réel retourné. Si un outil échoue, explique brièvement pourquoi et tente aussitôt une meilleure approche.",
     ]
 
     state_bits = []
     if work_dir:
         if git_ctx:
             dirty_txt = f", {git_ctx['dirty']} modifié(s)" if git_ctx.get("dirty") else ", propre"
-            state_bits.append(f"Projet actif : {git_ctx['project']} ({work_dir}) · branche `{git_ctx['branch']}`{dirty_txt}")
+            state_bits.append(f"Projet actif du Studio : {git_ctx['project']} ({work_dir}) · branche `{git_ctx['branch']}`{dirty_txt}")
             if git_ctx.get("files"):
                 state_bits.append("Fichiers modifiés : " + ", ".join(git_ctx["files"]))
         else:
-            state_bits.append(f"Dossier actif : {norm_project(work_dir)} ({work_dir})")
+            state_bits.append(f"Dossier actif du Studio : {norm_project(work_dir)} ({work_dir})")
+    if projs:
+        p_txt = " ; ".join(f"{p['name']}={p['cwd']}" for p in projs)
+        state_bits.append(f"Projets connus : {p_txt}")
     if active_ws.get("id") is not None:
         win_desc = f" | Fenêtre active : {active_win.get('class', '?')} ({clip(active_win.get('title') or '', 40)})" if active_win.get("address") else ""
         state_bits.append(f"Bureau Hyprland : {active_ws.get('id')}{win_desc}")
     if active_agents:
         ag_lines = [
-            f"{a['id']} [{a['kind']}/{a['status']}] {a['project']}" + (f" · {a['tool']}" if a.get("tool") else "")
+            f"{a['id']} [{a['kind']}/{a['status']}] {a['project']} ({a.get('cwd') or ''})" + (f" · {a['tool']}" if a.get("tool") else "")
             for a in active_agents
         ]
         state_bits.append("Agents en direct : " + " ; ".join(ag_lines))

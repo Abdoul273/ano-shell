@@ -391,6 +391,7 @@ def prepare_live_declarations(raw_decls: list[dict[str, Any]], blocking: bool = 
 # ── Classification parallèle vs séquentielle des outils ───────────────────────
 
 _SEQUENTIAL_EXACT = {
+    "katana_commander",
     "shell_control",
     "agent_focus",
     "agent_close",
@@ -1414,7 +1415,7 @@ class VoiceEngine:
 
         kwargs: dict[str, Any] = {
             "response_modalities": ["AUDIO"],
-            "temperature": 0.45,
+            "temperature": 0.3,
             "system_instruction": sys_prompt,
             "input_audio_transcription": in_tr_cfg,
             "output_audio_transcription": out_tr_cfg,
@@ -1820,6 +1821,7 @@ class VoiceEngine:
         loop = asyncio.get_running_loop()
 
         overlay_show_sent = False
+        current_call_ref: dict[str, Any] = {"id": "", "name": "", "badge": {}}
 
         def _forward_tool_event(ev: dict[str, Any]) -> None:
             nonlocal overlay_show_sent
@@ -1828,6 +1830,17 @@ class VoiceEngine:
             ev_kind = ev.get("type") or ev.get("event")
             if ev_kind == "plan" and isinstance(ev.get("steps"), list):
                 loop.call_soon_threadsafe(self.emit_plan, ev["steps"])
+            elif ev_kind in ("progress", "status") and ev.get("text"):
+                cid_now = current_call_ref.get("id")
+                name_now = current_call_ref.get("name")
+                if cid_now and name_now:
+                    loop.call_soon_threadsafe(
+                        self.emit_tool_start,
+                        cid_now,
+                        name_now,
+                        _clip(ev.get("text"), 88),
+                        current_call_ref.get("badge") or {},
+                    )
             elif ev_kind in ("overlay_hide", "overlay_show"):
                 if ev_kind == "overlay_show":
                     overlay_show_sent = True
@@ -1838,12 +1851,16 @@ class VoiceEngine:
             name = call["name"]
             args = call["args"]
             idx = call_index[cid]
+            if not isolated_ctx:
+                current_call_ref["id"] = cid
+                current_call_ref["name"] = name
+                current_call_ref["badge"] = call["badge"]
             if plan_steps:
                 plan_steps[idx]["status"] = "running"
                 self.emit_plan(plan_steps)
             self.emit_tool_start(cid, name, call["label"], call["badge"])
 
-            timeout_s = 300.0 if name in ("agy_subagent", "parallel_subagents") else 60.0
+            timeout_s = 300.0 if name in ("agy_subagent", "parallel_subagents") else (240.0 if name == "katana_commander" else 60.0)
             t0 = time.monotonic()
             call_ctx = (
                 {**ctx_state, "pending_images": []}

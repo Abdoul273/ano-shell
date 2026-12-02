@@ -869,4 +869,49 @@ def test_agentos_qml_voice_scene_no_overlap():
     assert "Agents.sendVoiceText(msg);" in qml
 
 
+def test_voice_bundle_intelligence_and_project_cwd_resolution(monkeypatch, tmp_path):
+    """Vérifie le cerveau katana_commander, l'exclusion de file_controller et la résolution floue des projets."""
+    agents_path = ROOT / "bin" / "ano-agents"
+    loader = importlib.machinery.SourceFileLoader("ano_agents_intel_test", str(agents_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    amod = importlib.util.module_from_spec(spec)
+    loader.exec_module(amod)
+
+    fake_proj = tmp_path / "ano-shell"
+    fake_proj.mkdir()
+    monkeypatch.setattr(
+        amod,
+        "list_projects",
+        lambda: [{"name": "ano-shell", "cwd": str(fake_proj), "branch": "main", "source": "git", "active": True}],
+    )
+
+    assert amod._resolve_project_cwd("Ano Shell") == str(fake_proj)
+    assert amod._resolve_project_cwd("ano-shell") == str(fake_proj)
+
+    bundle = amod.get_voice_tool_bundle(cwd=str(fake_proj))
+    names = {d["name"] for d in bundle["declarations"]}
+    assert "katana_commander" in names
+    assert "agy_subagent" in names
+    assert "file_controller" not in names
+    assert "AGENT VS FICHIER" in bundle["system_context"]
+    assert f"ano-shell={fake_proj}" in bundle["system_context"]
+
+    captured = {}
+
+    def _fake_commander(prompt, default_cwd="", stream=False, emit_cb=None, save_history=True):
+        captured["prompt"] = prompt
+        captured["cwd"] = default_cwd
+        captured["save_history"] = save_history
+        return {"ok": True, "reply": "Mission exécutée dans Antigravity.", "executed": [{"ok": True, "label": "GUI OK"}]}
+
+    monkeypatch.setattr(amod, "commander", _fake_commander)
+    res = amod.execute_voice_tool("katana_commander", {"instruction": "Ouvre ano-shell dans Antigravity", "cwd": "Ano Shell"})
+    assert res["ok"] is True
+    assert captured["cwd"] == str(fake_proj)
+    assert captured["save_history"] is False
+    assert "Mission exécutée" in res["result"]
+
+
+
 
