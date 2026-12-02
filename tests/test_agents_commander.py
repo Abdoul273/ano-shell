@@ -457,7 +457,7 @@ def test_pc_act_batch_and_agy_subagent_stream_json(tmp_path, monkeypatch):
         ctx_state={},
     )
     assert ok_b is True
-    assert "3 étapes" in out_b and "capture OK" in out_b
+    assert "3 étape(s)" in out_b and "capture OK" in out_b
     assert ops == [("mouse", "click", 400, 800), ("kbd", "type", "salut", True), ("shot",)]
 
     # 4. Sous-agent officiel `agy_subagent` (stream-json NDJSON)
@@ -517,3 +517,51 @@ def test_pc_act_batch_and_agy_subagent_stream_json(tmp_path, monkeypatch):
     assert "--output-format" in launched_cmds[0] and "stream-json" in launched_cmds[0]
     assert "-p" in launched_cmds[0] and "Audite le dépôt" in launched_cmds[0]
     assert any(e.get("event") == "status" for e in emitted)
+
+
+def test_pc_act_stops_before_blind_second_click_and_hover_captures(monkeypatch):
+    import io
+
+    from PIL import Image
+
+    mod = _load_agents()
+
+    # Réticule curseur sur capture sans erreur
+    img = Image.new("RGB", (1920, 1080), (20, 24, 34))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG")
+    b64, size = mod._render_screenshot_b64(buf.getvalue(), grid=True, cursor_norm=(55, 602))
+    assert b64 and size and size[0] == 1152
+
+    # Garde-fou anti-actions aveugles : 2 clics distincts + type -> s'arrête après le 1er clic et capture !
+    real_mouse = mod.tool_pc_mouse
+    events = []
+    monkeypatch.setattr(mod, "_ensure_desktop_visible", lambda _ctx: None)
+    monkeypatch.setattr(mod, "tool_pc_mouse", lambda **kw: (events.append(("mouse", kw["action"], kw["x"], kw["y"])) or (True, "ok")))
+    monkeypatch.setattr(mod, "tool_pc_keyboard", lambda **kw: (events.append(("kbd", kw["text"])) or (True, "ok")))
+    monkeypatch.setattr(mod, "tool_pc_screenshot", lambda **kw: (events.append(("shot",)) or (True, "capture OK")))
+
+    ok, out = mod.tool_pc_act(
+        steps=[
+            {"op": "click", "x": 80, "y": 100},
+            {"op": "click", "x": 500, "y": 850},
+            {"op": "type", "text": "deo-dub"},
+            {"op": "type", "text": "bonjour"},
+        ],
+        capture_after=True,
+        ctx_state={},
+    )
+    assert ok is True
+    assert "Pause de vérification visuelle" in out
+    assert events == [("mouse", "click", 80, 100), ("shot",)]
+
+    # Hover dans tool_pc_mouse déclenche wiggle XWayland + capture auto
+    hover_ops = []
+    monkeypatch.setattr(mod, "tool_pc_mouse", real_mouse)
+    monkeypatch.setattr(mod, "_active_monitor", lambda: {"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "logical_w": 1920, "logical_h": 1080})
+    monkeypatch.setattr(mod, "_pc_move_cursor", lambda px, py: (hover_ops.append(("move", px, py)) or (True, "ok")))
+    monkeypatch.setattr(mod, "_ydotool_run", lambda args, **kw: (hover_ops.append(("yd", tuple(args))) or (True, "ok")))
+    ok_h, out_h = mod.tool_pc_mouse(action="hover", x=55, y=602, ctx_state={})
+    assert ok_h is True and "Survol (hover)" in out_h and "capture OK" in out_h
+    assert hover_ops[0][0] == "move"
+    assert ("yd", ("mousemove", "--", "1", "0")) in hover_ops
