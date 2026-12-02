@@ -517,6 +517,7 @@ Item {
 
         host: lazyHost
         wantOpen: root.screenState.agentos
+        keepLoaded: !Glass.lazyPanels || Boolean(loaded && loaded.aiThinking)
         sourceComponent: Component {
             Item {
                 property alias panel: p

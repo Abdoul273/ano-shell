@@ -1709,9 +1709,21 @@ def dispatch_agent(kind, cwd="", prompt="", model="", effort=""):
     target = cwd if cwd and os.path.isdir(cwd) else str(HOME)
     prompt = clean_launch_prompt(prompt)
     if kind == "antigravity":
+        # Antigravity Hub 2.0 est une app Electron multi-projets : si déjà ouverte, la focus
+        # au lieu de lancer une 2e instance (passer un chemin dossier ouvre une fenêtre blanche).
+        existing = _find_hypr_window("antigravity")
+        if existing and existing.get("address"):
+            addr = existing["address"]
+            _hypr_dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})', f"focuswindow address:{addr}")
+            return
         bin_path = shutil.which("antigravity") or "/opt/Antigravity/antigravity"
-        args = [bin_path, target] if cwd and os.path.isdir(cwd) else [bin_path]
-        subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.Popen(
+            [bin_path],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_hypr_env(),
+        )
         return
     cmds = {
         "claude": "claude",
@@ -2547,7 +2559,7 @@ def set_agent_model(model, effort="", agent_id="", kind=""):
             "slug": slug,
             "detail": (
                 f"Antigravity App (fenêtre graphique Electron) n'expose pas de commande CLI pour changer le modèle à chaud "
-                f"dans l'onglet ouvert.{hint}"
+                f"dans l'onglet ouvert.{hint} Tu peux le changer directement à l'écran via pc_screenshot puis pc_mouse sur le sélecteur de modèle."
             ),
         }
 
@@ -2867,7 +2879,6 @@ ANO_CORE_TOOLS = (
     "open_app",
     "close_app",
     "computer_settings",
-    "computer_control",
     "system_state",
     "web_search",
     "weather_report",
@@ -3399,6 +3410,621 @@ def tool_system_control(action="state", value=""):
     return False, f"Action système inconnue : {action}"
 
 
+# ───────────────────────── Contrôle PC complet (Computer Use : vision, souris, clavier) ─────────────────────────
+
+_PC_TERMINAL_CLASSES = {
+    "kitty", "foot", "alacritty", "wezterm", "konsole", "terminal",
+    "xterm", "ghostty", "terminator", "tilix", "urxvt", "st-256color",
+}
+
+_PC_LINUX_KEYCODES = {
+    "esc": 1, "escape": 1, "echap": 1,
+    "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+    "-": 12, "minus": 12, "=": 13, "equal": 13,
+    "backspace": 14, "retour": 14,
+    "tab": 15,
+    "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
+    "[": 26, "]": 27,
+    "enter": 28, "return": 28, "entree": 28, "kp_enter": 96,
+    "ctrl": 29, "control": 29, "leftctrl": 29, "lctrl": 29,
+    "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
+    ";": 39, "'": 40, "`": 41,
+    "shift": 42, "leftshift": 42, "lshift": 42, "maj": 42,
+    "\\": 43,
+    "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+    ",": 51, ".": 52, "/": 53,
+    "rightshift": 54, "rshift": 54,
+    "alt": 56, "leftalt": 56, "lalt": 56,
+    "space": 57, "spacebar": 57, "espace": 57,
+    "capslock": 58,
+    "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+    "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88,
+    "rightctrl": 97, "rctrl": 97,
+    "rightalt": 100, "ralt": 100, "altgr": 100,
+    "home": 102, "debut": 102,
+    "up": 103, "haut": 103,
+    "pageup": 104, "pgup": 104,
+    "left": 105, "gauche": 105,
+    "right": 106, "droite": 106,
+    "end": 107, "fin": 107,
+    "down": 108, "bas": 108,
+    "pagedown": 109, "pgdn": 109,
+    "insert": 110,
+    "delete": 111, "del": 111, "suppr": 111,
+    "super": 125, "meta": 125, "win": 125, "logo": 125, "cmd": 125,
+}
+
+_PC_WTYPE_MODS = {
+    "ctrl": "ctrl", "control": "ctrl", "leftctrl": "ctrl", "lctrl": "ctrl",
+    "shift": "shift", "leftshift": "shift", "lshift": "shift", "maj": "shift",
+    "alt": "alt", "leftalt": "alt", "lalt": "alt",
+    "super": "logo", "meta": "logo", "win": "logo", "logo": "logo", "cmd": "logo",
+}
+
+
+def _input_env():
+    """Environnement Wayland/Hyprland/ydotool complet (résout YDOTOOL_SOCKET et WAYLAND_DISPLAY)."""
+    env = _hypr_env()
+    rd = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    if not env.get("WAYLAND_DISPLAY"):
+        for sock in sorted(Path(rd).glob("wayland-*")):
+            if not sock.name.endswith(".lock"):
+                env["WAYLAND_DISPLAY"] = sock.name
+                break
+    cur_sock = env.get("YDOTOOL_SOCKET") or ""
+    if not cur_sock or not Path(cur_sock).exists():
+        for cand in (f"{rd}/.ydotool_socket", "/tmp/.ydotool_socket"):
+            if Path(cand).exists():
+                env["YDOTOOL_SOCKET"] = cand
+                break
+    return env
+
+
+def _ensure_desktop_visible(ctx_state):
+    """Masque temporairement l'overlay Agent OS pour libérer l'écran et le focus clavier/souris."""
+    if not isinstance(ctx_state, dict) or ctx_state.get("overlay_hidden"):
+        return
+    if ctx_state.get("stream"):
+        _emit_stream({"event": "overlay_hide"})
+    try:
+        subprocess.run(
+            ["qs", "-c", SHELL_NAME, "ipc", "call", "agentos", "close"],
+            capture_output=True, text=True, timeout=1.5, check=False, env=_input_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    ctx_state["overlay_hidden"] = True
+    time.sleep(0.42)
+
+
+def _restore_agentos_overlay(ctx_state):
+    """Réaffiche Agent OS à la fin d'une séquence Computer Use (sauf demande explicite de fermeture)."""
+    if not isinstance(ctx_state, dict):
+        return
+    if not ctx_state.get("overlay_hidden") or ctx_state.get("keep_overlay_closed"):
+        return
+    if ctx_state.get("stream"):
+        _emit_stream({"event": "overlay_show"})
+    try:
+        subprocess.run(
+            ["qs", "-c", SHELL_NAME, "ipc", "call", "agentos", "open"],
+            capture_output=True, text=True, timeout=1.5, check=False, env=_input_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    ctx_state["overlay_hidden"] = False
+
+
+def _active_monitor():
+    """Retourne la géométrie logique et physique du moniteur Hyprland focalisé."""
+    mons = _hypr_json("monitors") or []
+    mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None) or {}
+    phys_w = max(1, int(mon.get("width") or 1920))
+    phys_h = max(1, int(mon.get("height") or 1080))
+    scale = float(mon.get("scale") or 1.0)
+    if scale <= 0:
+        scale = 1.0
+    # Rotation 90/270 (transform 1 ou 3) inverse largeur et hauteur logiques
+    tf = int(mon.get("transform") or 0)
+    if tf in (1, 3, 5, 7):
+        phys_w, phys_h = phys_h, phys_w
+    return {
+        "name": str(mon.get("name") or ""),
+        "x": int(mon.get("x") or 0),
+        "y": int(mon.get("y") or 0),
+        "width": phys_w,
+        "height": phys_h,
+        "scale": scale,
+        "logical_w": max(1, round(phys_w / scale)),
+        "logical_h": max(1, round(phys_h / scale)),
+    }
+
+
+def _norm_to_px(x, y, mon, coord_space="norm1000"):
+    """Convertit des coordonnées normalisées 0..1000 (ou pixels bruts) en pixels logiques Hyprland."""
+    mx, my = mon["x"], mon["y"]
+    lw, lh = mon["logical_w"], mon["logical_h"]
+    fx, fy = float(x), float(y)
+    if str(coord_space or "norm1000").lower() == "px":
+        px = round(fx)
+        py = round(fy)
+    else:
+        fx = max(0.0, min(1000.0, fx))
+        fy = max(0.0, min(1000.0, fy))
+        px = mx + round((fx / 1000.0) * (lw - 1))
+        py = my + round((fy / 1000.0) * (lh - 1))
+    px = max(mx, min(mx + lw - 1, px))
+    py = max(my, min(my + lh - 1, py))
+    return px, py
+
+
+def _px_to_norm(px, py, mon):
+    """Convertit des pixels logiques Hyprland en coordonnées normalisées 0..1000."""
+    nx = round(((float(px) - mon["x"]) / max(1, mon["logical_w"] - 1)) * 1000)
+    ny = round(((float(py) - mon["y"]) / max(1, mon["logical_h"] - 1)) * 1000)
+    return max(0, min(1000, nx)), max(0, min(1000, ny))
+
+
+def _parse_norm_region(region_str):
+    """Parse une zone 'x1,y1,x2,y2' en repère 0..1000 (retourne None si invalide)."""
+    raw = str(region_str or "").strip()
+    if not raw:
+        return None
+    nums = [float(m) for m in re.findall(r"-?\d+(?:\.\d+)?", raw)]
+    if len(nums) != 4:
+        return None
+    x1, y1, x2, y2 = [max(0.0, min(1000.0, n)) for n in nums]
+    if x2 - x1 < 20 or y2 - y1 < 20:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _render_screenshot_b64(raw_bytes, grid=True, region=None):
+    """Redimensionne la capture, applique optionnellement un zoom region et une grille 0..1000, renvoie JPEG base64."""
+    import base64
+    import io
+
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return base64.b64encode(raw_bytes).decode("ascii"), None
+
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    orig_w, orig_h = img.size
+    rx1, ry1, rx2, ry2 = region if region else (0.0, 0.0, 1000.0, 1000.0)
+    if region:
+        cx1 = max(0, min(orig_w - 2, round((rx1 / 1000.0) * orig_w)))
+        cy1 = max(0, min(orig_h - 2, round((ry1 / 1000.0) * orig_h)))
+        cx2 = max(cx1 + 2, min(orig_w, round((rx2 / 1000.0) * orig_w)))
+        cy2 = max(cy1 + 2, min(orig_h, round((ry2 / 1000.0) * orig_h)))
+        img = img.crop((cx1, cy1, cx2, cy2))
+
+    max_w = 1280
+    if img.width > max_w:
+        new_h = max(1, round(img.height * (max_w / img.width)))
+        img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
+
+    if grid:
+        overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        w, h = img.size
+        span_x = max(1.0, rx2 - rx1)
+        span_y = max(1.0, ry2 - ry1)
+        step_x = 100 if not region else max(20, round(span_x / 5 / 10) * 10)
+        step_y = 100 if not region else max(20, round(span_y / 5 / 10) * 10)
+
+        start_x = int(rx1 // step_x + 1) * step_x
+        gx = start_x
+        while gx < rx2 - 5:
+            px = round(((gx - rx1) / span_x) * w)
+            draw.line([(px, 0), (px, h)], fill=(120, 220, 255, 62), width=1)
+            lbl = str(int(gx))
+            draw.rectangle([(px - 14, 2), (px + 14, 15)], fill=(10, 14, 24, 185))
+            draw.text((px - 11, 3), lbl, fill=(170, 240, 255, 245))
+            draw.rectangle([(px - 14, h - 16), (px + 14, h - 2)], fill=(10, 14, 24, 185))
+            draw.text((px - 11, h - 15), lbl, fill=(170, 240, 255, 245))
+            gx += step_x
+
+        start_y = int(ry1 // step_y + 1) * step_y
+        gy = start_y
+        while gy < ry2 - 5:
+            py = round(((gy - ry1) / span_y) * h)
+            draw.line([(0, py), (w, py)], fill=(120, 220, 255, 62), width=1)
+            lbl = str(int(gy))
+            draw.rectangle([(2, py - 7), (30, py + 7)], fill=(10, 14, 24, 185))
+            draw.text((5, py - 6), lbl, fill=(170, 240, 255, 245))
+            draw.rectangle([(w - 30, py - 7), (w - 2, py + 7)], fill=(10, 14, 24, 185))
+            draw.text((w - 27, py - 6), lbl, fill=(170, 240, 255, 245))
+            gy += step_y
+
+        img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=82, optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), img.size
+
+
+def _pc_desktop_context(mon):
+    """Résumé compact de la position du curseur et des fenêtres visibles en repère 0..1000."""
+    cur = _hypr_json("cursorpos") or {}
+    cx, cy = cur.get("x"), cur.get("y")
+    cursor_txt = "inconnu"
+    if cx is not None and cy is not None:
+        nx, ny = _px_to_norm(cx, cy, mon)
+        cursor_txt = f"({nx}, {ny}) en 0..1000 [px: {cx},{cy}]"
+
+    active = _hypr_json("activewindow") or {}
+    act_ws = (_hypr_json("activeworkspace") or {}).get("id")
+    clients = _hypr_json("clients") or []
+    vis = []
+    for c in clients:
+        if (c.get("workspace") or {}).get("id") != act_ws or c.get("hidden"):
+            continue
+        at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
+        x1, y1 = _px_to_norm(at[0], at[1], mon)
+        x2, y2 = _px_to_norm(at[0] + sz[0], at[1] + sz[1], mon)
+        mark = "*" if c.get("address") == active.get("address") else "-"
+        vis.append(f"{mark} {c.get('class', '?')} «{clip(c.get('title') or '', 36)}» box=[{x1},{y1},{x2},{y2}]")
+
+    act_desc = f"{active.get('class', '?')} «{clip(active.get('title') or '', 45)}»" if active.get("address") else "aucune"
+    lines = [
+        f"Écran {mon['name'] or 'principal'} : {mon['logical_w']}x{mon['logical_h']} (scale {mon['scale']:g}) | Bureau actif : {act_ws}",
+        f"Curseur : {cursor_txt} | Fenêtre active : {act_desc}",
+    ]
+    if vis:
+        lines.append("Fenêtres visibles (repère 0..1000) : " + " ; ".join(vis[:8]))
+    return "\n".join(lines)
+
+
+def tool_pc_screenshot(grid=True, region="", wait_ms=0, ctx_state=None):
+    """Capture l'écran réel (grim -c), applique la grille 0..1000 et injecte l'image dans la vision Gemini."""
+    if not shutil.which("grim"):
+        return False, "Outil `grim` introuvable pour la capture d'écran Wayland."
+    _ensure_desktop_visible(ctx_state)
+    delay = max(0, min(3000, int(wait_ms or 0)))
+    if delay:
+        time.sleep(delay / 1000.0)
+
+    mon = _active_monitor()
+    reg = _parse_norm_region(region)
+    env = _input_env()
+
+    cmd = ["grim", "-c"]
+    if mon["name"]:
+        cmd.extend(["-o", mon["name"]])
+    cmd.extend(["-t", "jpeg", "-q", "86", "-"])
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=6, check=False, env=env)
+        if r.returncode != 0 or not r.stdout:
+            # Repli sans -o (capture globale)
+            r = subprocess.run(["grim", "-c", "-t", "jpeg", "-q", "86", "-"], capture_output=True, timeout=6, check=False, env=env)
+        if r.returncode != 0 or not r.stdout:
+            err = (r.stderr or b"").decode("utf-8", errors="ignore").strip()
+            return False, f"Échec capture grim : {clip(err or 'sortie vide', 160)}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Échec capture grim : {clip(str(exc), 160)}"
+
+    b64, size = _render_screenshot_b64(r.stdout, grid=bool(grid), region=reg)
+    if isinstance(ctx_state, dict):
+        ctx_state.setdefault("pending_images", []).append({
+            "mimeType": "image/jpeg",
+            "data": b64,
+            "region": reg,
+            "grid": bool(grid),
+        })
+
+    ctx_txt = _pc_desktop_context(mon)
+    reg_note = f" | Zoom zone [{int(reg[0])},{int(reg[1])},{int(reg[2])},{int(reg[3])}] (graduations en coordonnées globales 0..1000)" if reg else ""
+    sz_note = f" ({size[0]}x{size[1]})" if size else ""
+    return True, f"Capture écran transmise à ta vision{sz_note}{reg_note}.\n{ctx_txt}"
+
+
+def _pc_move_cursor(px, py):
+    """Positionne exactement le curseur aux coordonnées logiques Hyprland (px, py) avec vérification."""
+    ix, iy = int(px), int(py)
+    ok, _ = _hypr_dispatch(f"hl.dsp.cursor.move({{ x = {ix}, y = {iy} }})", f"movecursor {ix} {iy}")
+    if not ok:
+        ok, _ = _hypr_dispatch("", f"movecursor {ix} {iy}")
+    if ok:
+        time.sleep(0.03)
+        cur = _hypr_json("cursorpos") or {}
+        if cur.get("x") is not None and abs(float(cur["x"]) - ix) <= 6 and abs(float(cur["y"]) - iy) <= 6:
+            return True, f"Curseur → ({ix},{iy})"
+        # Repli syntaxe legacy directe si Lua n'a pas déplacé le curseur
+        _hypr_dispatch("", f"movecursor {ix} {iy}")
+        time.sleep(0.03)
+        cur = _hypr_json("cursorpos") or {}
+        if cur.get("x") is not None and abs(float(cur["x"]) - ix) <= 6 and abs(float(cur["y"]) - iy) <= 6:
+            return True, f"Curseur → ({ix},{iy})"
+    if shutil.which("ydotool"):
+        try:
+            r = subprocess.run(
+                ["ydotool", "mousemove", "-a", "-x", str(ix), "-y", str(iy)],
+                capture_output=True, text=True, timeout=2.5, check=False, env=_input_env(),
+            )
+            if r.returncode == 0:
+                return True, f"Curseur → ({ix},{iy}) [ydotool]"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return False, f"Impossible de déplacer le curseur vers ({ix},{iy})."
+
+
+def _ydotool_run(args, stdin_text=None, timeout=4.0):
+    if not shutil.which("ydotool"):
+        return False, "ydotool introuvable (installe ydotool et lance ydotoold)."
+    env = _input_env()
+    try:
+        r = subprocess.run(
+            ["ydotool", *args],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=env,
+        )
+        if r.returncode == 0:
+            return True, (r.stdout or "").strip() or "ok"
+        err = (r.stderr or r.stdout or "").strip()
+        if "socket" in err.lower() or "connect" in err.lower():
+            return False, f"ydotoold injoignable ({env.get('YDOTOOL_SOCKET', 'socket absent')}) : {clip(err, 120)}"
+        return False, clip(err or f"code {r.returncode}", 140)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, clip(str(exc), 140)
+
+
+def tool_pc_mouse(
+    action="click",
+    x=None,
+    y=None,
+    to_x=None,
+    to_y=None,
+    direction="down",
+    amount=5,
+    coord_space="norm1000",
+    capture_after=False,
+    ctx_state=None,
+):
+    """Pilote le curseur et la souris sur Hyprland/Wayland (click, double_click, triple_click, right_click, middle_click, move, drag, scroll)."""
+    act = _fold_text(action or "click")
+    _ensure_desktop_visible(ctx_state)
+    mon = _active_monitor()
+
+    def _maybe_capture(ok_res, msg_res):
+        if ok_res and capture_after:
+            time.sleep(0.38)
+            cap_ok, cap_msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
+            if cap_ok:
+                return True, f"{msg_res}\n{cap_msg}"
+        return ok_res, msg_res
+
+    px = py = None
+    if x is not None and y is not None:
+        px, py = _norm_to_px(x, y, mon, coord_space=coord_space)
+
+    if act == "move":
+        if px is None:
+            return False, "Coordonnées x et y requises pour move."
+        ok, msg = _pc_move_cursor(px, py)
+        return _maybe_capture(ok, msg)
+
+    if act in ("click", "left_click", "double_click", "triple_click", "right_click", "middle_click"):
+        if px is not None:
+            mok, mmsg = _pc_move_cursor(px, py)
+            if not mok:
+                return False, f"Clic annulé : {mmsg}"
+            time.sleep(0.04)
+        mask = "0xC1" if act == "right_click" else ("0xC2" if act == "middle_click" else "0xC0")
+        yd_args = ["click"]
+        if act == "double_click":
+            yd_args.extend(["-r", "2", "-D", "35"])
+        elif act == "triple_click":
+            yd_args.extend(["-r", "3", "-D", "35"])
+        yd_args.append(mask)
+        ok, out = _ydotool_run(yd_args, timeout=3.0)
+        if not ok:
+            return False, f"Échec {act} : {out}"
+        pos_txt = f"({round(float(x))},{round(float(y))}) [px:{px},{py}]" if px is not None else "position actuelle"
+        return _maybe_capture(True, f"{act} effectué à {pos_txt}.")
+
+    if act == "drag":
+        if px is None or to_x is None or to_y is None:
+            return False, "Coordonnées x, y, to_x, to_y requises pour drag."
+        tx, ty = _norm_to_px(to_x, to_y, mon, coord_space=coord_space)
+        mok, mmsg = _pc_move_cursor(px, py)
+        if not mok:
+            return False, f"Drag annulé : {mmsg}"
+        time.sleep(0.05)
+        ok_d, out_d = _ydotool_run(["click", "0x40"], timeout=2.0)
+        if not ok_d:
+            return False, f"Échec pression drag : {out_d}"
+        steps = 10
+        for step in range(1, steps + 1):
+            ix = round(px + (tx - px) * (step / steps))
+            iy = round(py + (ty - py) * (step / steps))
+            _pc_move_cursor(ix, iy)
+            time.sleep(0.018)
+        ok_u, out_u = _ydotool_run(["click", "0x80"], timeout=2.0)
+        if not ok_u:
+            return False, f"Échec relâchement drag : {out_u}"
+        return _maybe_capture(True, f"Glisser-déposer ({px},{py}) → ({tx},{ty}) effectué.")
+
+    if act == "scroll":
+        if px is not None:
+            _pc_move_cursor(px, py)
+            time.sleep(0.03)
+        amt = max(1, min(40, int(amount or 5)))
+        d = _fold_text(direction or "down")
+        dx = amt if d in ("right", "droite") else (-amt if d in ("left", "gauche") else 0)
+        dy = amt if d in ("up", "haut") else (-amt if d in ("down", "bas") else 0)
+        if dx == 0 and dy == 0:
+            dy = -amt
+        ok, out = _ydotool_run(["mousemove", "--wheel", "--", str(dx), str(dy)], timeout=3.0)
+        if not ok:
+            return False, f"Échec scroll : {out}"
+        return _maybe_capture(True, f"Défilement {d} (x{amt}) effectué.")
+
+    return False, f"Action souris inconnue : {action}"
+
+
+def _wl_copy_nonblocking(text):
+    """Copie un texte dans le presse-papiers Wayland sans bloquer (wl-copy reste démonisé)."""
+    if not shutil.which("wl-copy"):
+        return False, "wl-copy introuvable."
+    try:
+        proc = subprocess.Popen(
+            ["wl-copy"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=_input_env(),
+        )
+        assert proc.stdin is not None
+        proc.stdin.write(str(text).encode("utf-8"))
+        proc.stdin.close()
+        time.sleep(0.05)
+        return True, "Copié dans le presse-papiers."
+    except OSError as exc:
+        return False, clip(str(exc), 140)
+
+
+def _pc_send_key_combo(combo_str):
+    """Envoie une touche ou un raccourci (ex. 'enter', 'ctrl+v', 'ctrl+shift+p') via ydotool key (repli wtype)."""
+    raw = str(combo_str or "").strip()
+    if not raw:
+        return False, "Touche ou raccourci vide."
+    parts = [p.strip().lower() for p in re.split(r"[+\s]+", raw) if p.strip()]
+    if not parts:
+        return False, "Touche ou raccourci vide."
+
+    if all(p in _PC_LINUX_KEYCODES for p in parts):
+        events = [f"{_PC_LINUX_KEYCODES[p]}:1" for p in parts] + [f"{_PC_LINUX_KEYCODES[p]}:0" for p in reversed(parts)]
+        ok, _ = _ydotool_run(["key", *events], timeout=3.0)
+        if ok:
+            return True, f"Touche/raccourci envoyé : {'+'.join(parts)}"
+
+    if shutil.which("wtype"):
+        mods = [p for p in parts if p in _PC_WTYPE_MODS]
+        nonmods = [p for p in parts if p not in _PC_WTYPE_MODS]
+        cmd = ["wtype"]
+        for m in mods:
+            cmd.extend(["-M", _PC_WTYPE_MODS[m]])
+        for k in (nonmods or ["space"]):
+            cmd.extend(["-k", k])
+        for m in reversed(mods):
+            cmd.extend(["-m", _PC_WTYPE_MODS[m]])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=2.5, check=False, env=_input_env())
+            if r.returncode == 0:
+                return True, f"Touche/raccourci envoyé (wtype) : {'+'.join(parts)}"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return False, f"Impossible d'envoyer la touche/combinaison « {raw} »."
+
+
+def tool_pc_keyboard(
+    action="type",
+    text="",
+    key="",
+    press_enter=False,
+    clear_first=False,
+    capture_after=False,
+    ctx_state=None,
+):
+    """Contrôle clavier complet sur Wayland & XWayland (type avec accents FR, key, hotkey, presse-papiers)."""
+    act = _fold_text(action or "type")
+
+    if act == "clipboard_get":
+        if not shutil.which("wl-paste"):
+            return False, "wl-paste introuvable."
+        try:
+            r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=2.0, check=False, env=_input_env())
+            return r.returncode == 0, clip(r.stdout, 900) if r.returncode == 0 else "Presse-papiers vide ou illisible."
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, clip(str(exc), 140)
+
+    if act == "clipboard_set":
+        return _wl_copy_nonblocking(text)
+
+    _ensure_desktop_visible(ctx_state)
+
+    def _maybe_capture(ok_res, msg_res):
+        if ok_res and capture_after:
+            time.sleep(0.42)
+            cap_ok, cap_msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
+            if cap_ok:
+                return True, f"{msg_res}\n{cap_msg}"
+        return ok_res, msg_res
+
+    if act in ("key", "hotkey", "press"):
+        combo = key or text
+        ok, msg = _pc_send_key_combo(combo)
+        return _maybe_capture(ok, msg)
+
+    if act == "type":
+        txt = str(text or "")
+        if not txt:
+            return False, "Texte vide à saisir."
+        if clear_first:
+            _pc_send_key_combo("ctrl+a")
+            time.sleep(0.04)
+            _pc_send_key_combo("backspace")
+            time.sleep(0.04)
+
+        is_simple_ascii = all(32 <= ord(ch) <= 126 for ch in txt) and len(txt) <= 120
+        typed_ok = False
+        method = ""
+        if is_simple_ascii and shutil.which("ydotool"):
+            ok_t, _ = _ydotool_run(["type", "-d", "10", "-H", "8", "-f", "-"], stdin_text=txt, timeout=max(3.5, len(txt) * 0.04 + 2.0))
+            if ok_t:
+                typed_ok, method = True, "ydotool"
+
+        if not typed_ok:
+            # Gère parfaitement les accents français, emojis, multi-lignes ET les fenêtres XWayland (Electron/Antigravity)
+            ok_c, err_c = _wl_copy_nonblocking(txt)
+            if ok_c:
+                act_win = _hypr_json("activewindow") or {}
+                cls = (act_win.get("class") or "").lower()
+                paste_combo = "ctrl+shift+v" if cls in _PC_TERMINAL_CLASSES else "ctrl+v"
+                time.sleep(0.05)
+                ok_p, err_p = _pc_send_key_combo(paste_combo)
+                if ok_p:
+                    typed_ok, method = True, f"presse-papiers ({paste_combo})"
+                else:
+                    return False, f"Échec collage ({paste_combo}) : {err_p}"
+            elif shutil.which("wtype"):
+                try:
+                    r = subprocess.run(["wtype", "--", txt], capture_output=True, text=True, timeout=4.0, check=False, env=_input_env())
+                    if r.returncode == 0:
+                        typed_ok, method = True, "wtype"
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if not typed_ok:
+                return False, f"Échec saisie texte : {err_c}"
+
+        if press_enter:
+            time.sleep(0.09)
+            _pc_send_key_combo("enter")
+
+        ent_note = " + Entrée" if press_enter else ""
+        return _maybe_capture(True, f"Texte saisi ({method}{ent_note}) : « {clip(txt, 70)} »")
+
+    return False, f"Action clavier inconnue : {action}"
+
+
+def tool_pc_wait(seconds=1.0, capture_after=True, ctx_state=None):
+    """Attend un court délai puis reprend optionnellement une capture d'écran."""
+    sec = max(0.15, min(10.0, float(seconds or 1.0)))
+    time.sleep(sec)
+    if capture_after:
+        ok, msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
+        return ok, f"Attente de {sec:.1f} s terminée.\n{msg}"
+    return True, f"Attente de {sec:.1f} s terminée."
+
+
 def _memory_file():
     """Mémoire partagée ANO-GPT si présente, sinon mémoire autonome du shell."""
     lt = ANO_DIR / "memory/long_term.json"
@@ -3739,6 +4365,67 @@ def _native_tool_declarations():
             },
         },
         {
+            "name": "pc_screenshot",
+            "description": "Prend une capture d'écran temps réel du bureau (masque automatiquement Agent OS) et l'injecte directement dans ta vision pour analyser l'écran, lire le texte, repérer les boutons/champs et vérifier tes actions. Utilise toujours cet outil AVANT de cliquer sur une interface graphique.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "grid": {"type": "BOOLEAN", "description": "true (défaut) pour superposer une fine grille graduée 0..1000 afin de viser au pixel près"},
+                    "region": {"type": "STRING", "description": "Zone optionnelle 'x1,y1,x2,y2' en repère 0..1000 pour zoomer sur un détail ou un petit bouton"},
+                    "wait_ms": {"type": "INTEGER", "description": "Pause optionnelle en ms avant la capture (0..3000)"},
+                },
+            },
+        },
+        {
+            "name": "pc_mouse",
+            "description": "Contrôle complet du curseur et de la souris : cliquer, double-cliquer, triple-cliquer, clic droit, clic molette, déplacer, glisser-déposer (drag) et défiler (scroll). Coordonnées x,y en repère normalisé 0..1000 (0,0 = haut-gauche, 1000,1000 = bas-droite) aligné sur pc_screenshot.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": {
+                        "type": "STRING",
+                        "enum": ["click", "double_click", "triple_click", "right_click", "middle_click", "move", "drag", "scroll"],
+                    },
+                    "x": {"type": "NUMBER", "description": "Position X (0..1000 par défaut, ou pixels si coord_space='px')"},
+                    "y": {"type": "NUMBER", "description": "Position Y (0..1000 par défaut, ou pixels si coord_space='px')"},
+                    "to_x": {"type": "NUMBER", "description": "X d'arrivée (0..1000) pour action='drag'"},
+                    "to_y": {"type": "NUMBER", "description": "Y d'arrivée (0..1000) pour action='drag'"},
+                    "direction": {"type": "STRING", "enum": ["up", "down", "left", "right"], "description": "Direction pour action='scroll'"},
+                    "amount": {"type": "INTEGER", "description": "Amplitude du scroll (défaut: 5)"},
+                    "coord_space": {"type": "STRING", "enum": ["norm1000", "px"], "description": "Repère de coordonnées (défaut: norm1000)"},
+                    "capture_after": {"type": "BOOLEAN", "description": "true pour reprendre automatiquement une capture d'écran après l'action"},
+                },
+                "required": ["action"],
+            },
+        },
+        {
+            "name": "pc_keyboard",
+            "description": "Contrôle complet du clavier et du presse-papiers : saisir du texte (gère les accents français, Unicode, multi-lignes et les apps Electron/XWayland), appuyer sur une touche ou un raccourci (ex. 'enter', 'escape', 'ctrl+a', 'ctrl+l', 'ctrl+shift+p', 'alt+f4'), ou lire/écrire le presse-papiers.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "action": {"type": "STRING", "enum": ["type", "key", "hotkey", "clipboard_get", "clipboard_set"]},
+                    "text": {"type": "STRING", "description": "Texte à saisir (pour type ou clipboard_set)"},
+                    "key": {"type": "STRING", "description": "Touche ou raccourci (ex. 'enter', 'tab', 'escape', 'ctrl+a', 'ctrl+v', 'ctrl+shift+p')"},
+                    "press_enter": {"type": "BOOLEAN", "description": "true pour appuyer automatiquement sur Entrée juste après type"},
+                    "clear_first": {"type": "BOOLEAN", "description": "true pour faire Ctrl+A puis Retour arrière avant de taper"},
+                    "capture_after": {"type": "BOOLEAN", "description": "true pour reprendre automatiquement une capture d'écran juste après"},
+                },
+                "required": ["action"],
+            },
+        },
+        {
+            "name": "pc_wait",
+            "description": "Attend 0.2 à 10 secondes (chargement d'une application, page web ou réponse) puis prend automatiquement une capture d'écran si capture_after=true.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "seconds": {"type": "NUMBER", "description": "Durée d'attente en secondes (0.2..10)"},
+                    "capture_after": {"type": "BOOLEAN", "description": "true (défaut) pour capturer l'écran à la fin de l'attente"},
+                },
+            },
+        },
+        {
             "name": "run_shell",
             "description": "Exécute une commande bash sûre sur Arch Linux / Hyprland et retourne stdout/stderr. Utilise-la pour toute action système avancée (réglages précis, git, services systemd, pacman -Q, scripts, fichiers, etc.) quand aucun outil dédié ne suffit.",
             "parameters": {
@@ -3946,8 +4633,24 @@ def clear_chat_history():
     CHAT_HISTORY.unlink(missing_ok=True)
 
 
+def _prune_old_images(contents, keep=2):
+    """Conserve uniquement les `keep` captures inlineData les plus récentes dans l'historique de boucle."""
+    positions = []
+    for ci, msg in enumerate(contents):
+        parts = msg.get("parts") if isinstance(msg, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for pi, part in enumerate(parts):
+            if isinstance(part, dict) and "inlineData" in part:
+                positions.append((ci, pi))
+    if len(positions) <= keep:
+        return
+    for ci, pi in positions[:-keep]:
+        contents[ci]["parts"][pi] = {"text": "[Capture d'écran précédente remplacée par une capture plus récente]"}
+
+
 def call_gemini_tools(api_key, system_prompt, contents, tool_decls):
-    """Appel REST Gemini avec vrai Function Calling natif (repli de modèles + tolérance coupures réseau)."""
+    """Appel REST Gemini avec vrai Function Calling natif + vision multimodale (repli de modèles)."""
     import http.client
 
     models = ("gemini-2.5-flash", "gemini-flash-latest", "gemini-3.1-flash-lite")
@@ -3958,6 +4661,8 @@ def call_gemini_tools(api_key, system_prompt, contents, tool_decls):
         "generationConfig": {"temperature": 0.15},
     }
     raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    has_images = b'"inlineData"' in raw_body
+    req_timeout = 40 if has_images else 24
     last_err = "Gemini indisponible"
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
@@ -3968,7 +4673,7 @@ def call_gemini_tools(api_key, system_prompt, contents, tool_decls):
                 headers={"Content-Type": "application/json", "Connection": "close"},
             )
             try:
-                with urllib.request.urlopen(req, timeout=24) as resp:
+                with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                 cand = data["candidates"][0]
                 content = cand.get("content") or {"role": "model", "parts": []}
@@ -3998,6 +4703,56 @@ def _execute_commander_call(fname, args, ctx_state):
     agents_by_id = ctx_state["agents_by_id"]
     default_cwd = ctx_state["default_cwd"]
 
+    if fname == "pc_screenshot":
+        ok, out = tool_pc_screenshot(
+            grid=bool(args.get("grid", True)),
+            region=str(args.get("region") or ""),
+            wait_ms=int(args.get("wait_ms") or 0),
+            ctx_state=ctx_state,
+        )
+        reg = str(args.get("region") or "").strip()
+        lbl = f"Capture écran · zoom {reg}" if reg else "Capture écran · vision analysée"
+        return ok, out, "pc_screenshot", lbl if ok else f"Capture · {clip(out, 48)}"
+
+    if fname == "pc_mouse":
+        act = str(args.get("action") or "click")
+        ok, out = tool_pc_mouse(
+            action=act,
+            x=args.get("x"),
+            y=args.get("y"),
+            to_x=args.get("to_x"),
+            to_y=args.get("to_y"),
+            direction=str(args.get("direction") or "down"),
+            amount=int(args.get("amount") or 5),
+            coord_space=str(args.get("coord_space") or "norm1000"),
+            capture_after=bool(args.get("capture_after", False)),
+            ctx_state=ctx_state,
+        )
+        first_line = (out or "").splitlines()[0]
+        return ok, out, "pc_mouse", f"Souris · {clip(first_line, 52)}"
+
+    if fname == "pc_keyboard":
+        act = str(args.get("action") or "type")
+        ok, out = tool_pc_keyboard(
+            action=act,
+            text=str(args.get("text") or ""),
+            key=str(args.get("key") or ""),
+            press_enter=bool(args.get("press_enter", False)),
+            clear_first=bool(args.get("clear_first", False)),
+            capture_after=bool(args.get("capture_after", False)),
+            ctx_state=ctx_state,
+        )
+        first_line = (out or "").splitlines()[0]
+        return ok, out, "pc_keyboard", f"Clavier · {clip(first_line, 52)}"
+
+    if fname == "pc_wait":
+        ok, out = tool_pc_wait(
+            seconds=float(args.get("seconds") or 1.0),
+            capture_after=bool(args.get("capture_after", True)),
+            ctx_state=ctx_state,
+        )
+        return ok, out, "pc_wait", f"Pause · {float(args.get('seconds') or 1.0):.1f}s"
+
     if fname == "hypr_workspace":
         ok, out = tool_hypr_workspace(args.get("action") or "switch", args.get("workspace") or "")
         return ok, out, "hypr_workspace", f"Bureau · {clip(out, 55)}"
@@ -4012,7 +4767,10 @@ def _execute_commander_call(fname, args, ctx_state):
         return ok, out, "hypr_windows", f"Fenêtres · {clip(out, 55)}"
 
     if fname == "shell_control":
-        ok, out = tool_shell_control(args.get("action") or "", args.get("value") or "", args.get("extra") or "")
+        act_sc = str(args.get("action") or "")
+        if _fold_text(act_sc) in ("close_agentos", "agentos_close"):
+            ctx_state["keep_overlay_closed"] = True
+        ok, out = tool_shell_control(act_sc, args.get("value") or "", args.get("extra") or "")
         return ok, out, "shell_control", f"Shell · {clip(out, 55)}"
 
     if fname == "system_control":
@@ -4029,7 +4787,22 @@ def _execute_commander_call(fname, args, ctx_state):
         pr = clean_launch_prompt(str(args.get("prompt") or ""))
         mdl = str(args.get("model") or "")
         eff = str(args.get("effort") or "")
+        had_explicit_cwd = bool(args.get("cwd"))
         dispatch_agent(k, c, pr, model=mdl, effort=eff)
+        if k == "antigravity":
+            if pr or had_explicit_cwd:
+                todo = []
+                if had_explicit_cwd:
+                    todo.append(f"sélectionner le projet « {norm_project(c)} »")
+                if pr:
+                    todo.append(f"saisir et envoyer « {clip(pr, 40)} »")
+                detail = (
+                    "Antigravity App est ouverte/au premier plan. ATTENTION : c'est une application graphique (GUI) — "
+                    f"les actions suivantes ne sont PAS encore faites : {', '.join(todo)}. "
+                    "Appelle maintenant pc_screenshot puis pc_mouse / pc_keyboard pour les exécuter réellement à l'écran et vérifier."
+                )
+                return True, detail, "dispatch", "Ouvert ANTIGRAVITY (pilotage GUI à suivre)"
+            return True, "Antigravity App ouverte/au premier plan.", "dispatch", "Ouvert ANTIGRAVITY"
         m_tag = f" [{mdl}{(' ' + eff) if eff else ''}]" if (mdl or eff) else ""
         lbl = f"Lancé {k.upper()}{m_tag} · {norm_project(c)}" + (f" ({clip(pr, 36)})" if pr else "")
         return True, lbl, "dispatch", lbl
@@ -4151,6 +4924,20 @@ def _emit_stream(obj):
 
 def _friendly_tool_start(fname, args):
     args = args if isinstance(args, dict) else {}
+    if fname == "pc_screenshot":
+        return "Capture et analyse visuelle de l'écran…"
+    if fname == "pc_mouse":
+        act = str(args.get("action") or "click")
+        if args.get("x") is not None and args.get("y") is not None:
+            return f"Souris ({act}) à ({round(float(args['x']))}, {round(float(args['y']))})…"
+        return f"Souris ({act})…"
+    if fname == "pc_keyboard":
+        act = str(args.get("action") or "type")
+        if act == "type":
+            return f"Saisie clavier : « {clip(args.get('text') or '', 28)} »…"
+        return f"Clavier ({args.get('key') or act})…"
+    if fname == "pc_wait":
+        return f"Attente ({float(args.get('seconds') or 1.0):.1f} s)…"
     if fname == "agent_dispatch":
         return f"Déploiement de {str(args.get('kind') or 'agent').upper()}…"
     if fname == "agent_send":
@@ -4248,24 +5035,33 @@ def commander(prompt, default_cwd="", stream=False):
     )
     system = (
         "Tu es Katana AI, le Commandant IA omnipotent d'Agent OS sur Arch Linux / Hyprland.\n"
-        "Tu as le contrôle COMPLET de :\n"
-        "1) Tous les agents IA (agy, antigravity, claude, codex, copilot, opencode, gemini, aider) : lancer, parler en direct, inspecter, focus, stopper, fermer, escouade, permissions.\n"
-        "2) Tout Hyprland et le shell Caelestia / Ano Shell : changer de bureau (`hypr_workspace`), gérer les fenêtres (`hypr_windows`), piloter les panneaux/réglages/verre/minuteur/focus (`shell_control`), réglages rapides (`system_control`), exécuter toute commande sûre (`run_shell`).\n"
+        "Tu as le contrôle COMPLET du PC et des agents :\n"
+        "1) Contrôle visuel complet du bureau (VRAI Computer Use) : voir et analyser l'écran réel (`pc_screenshot`, avec grille normalisée 0..1000 et zoom `region`), piloter le curseur et la souris (`pc_mouse` : clic, double-clic, triple-clic, clic droit, déplacer, glisser-déposer, scroll), contrôler le clavier (`pc_keyboard` : taper du texte avec accents FR/Unicode et dans les apps XWayland/Electron, touches, raccourcis, presse-papiers) et patienter (`pc_wait`). Agent OS se masque automatiquement dès que tu utilises `pc_screenshot`, `pc_mouse` ou `pc_keyboard`, puis revient à la fin.\n"
+        "2) Tous les agents IA (agy, antigravity, claude, codex, copilot, opencode, gemini, aider) : lancer, parler en direct, inspecter, focus, stopper, fermer, escouade, permissions.\n"
+        "3) Tout Hyprland et le shell Caelestia / Ano Shell : changer de bureau (`hypr_workspace`), gérer les fenêtres (`hypr_windows`), piloter les panneaux/réglages/verre/minuteur/focus (`shell_control`), réglages rapides (`system_control`), exécuter toute commande sûre (`run_shell`).\n"
         f"{extra_ano_line}"
         f"MÉMOIRE LONG TERME :\n{ano_mem or '(aucune entrée)'}\n\n"
         "RÈGLES IMPÉRATIVES :\n"
-        "- AGIS VRAIMENT via les outils mis à ta disposition. Ne prétends JAMAIS avoir fait une action sans l'avoir exécutée et vérifiée.\n"
-        "- Pour CHANGER LE MODÈLE ou L'EFFORT d'un agent (`agy`, `antigravity`, `claude`, `codex`, `copilot`, `opencode`), appelle TOUJOURS `agent_set_model(model=..., effort=..., agent_id=..., kind=...)`.\n"
-        "  • N'envoie JAMAIS `/set model` ni `/set effort` via `agent_send` : ces commandes N'EXISTENT PAS. Sur AGY CLI, la vraie commande est `/model <Nom Exact>` (ex. `/model Gemini 4 Hydrogen (Medium)`), gérée et vérifiée automatiquement par `agent_set_model`.\n"
-        "  • Si l'utilisateur demande pour « agy » / « agy cli », cible `kind='agy'`. Si c'est pour « antigravity app » / l'application graphique, cible `kind='antigravity'` et rapporte honnêtement la limite GUI si l'outil retourne `ok: false`.\n"
+        "- AGIS VRAIMENT via les outils mis à ta disposition. Ne prétends JAMAIS avoir fait une action (cliqué, ouvert un dossier, envoyé un message…) sans l'avoir réellement exécutée ET vérifiée.\n"
+        "- PROTOCOLE COMPUTER USE (pour piloter toute application graphique — Antigravity App, Chrome, navigateur, paramètres, lecteur, bouton, champ texte, etc.) :\n"
+        "  1. Focus ou ouvre la fenêtre cible (`hypr_windows(action='focus', target=...)`, `system_control(action='open_app', ...)`, ou `agent_dispatch`).\n"
+        "  2. Appelle `pc_screenshot(grid=true)` pour VOIR l'écran réel avant de cliquer. Les coordonnées sont en repère normalisé 0..1000 (X de 0 à 1000 gauche→droite, Y de 0 à 1000 haut→bas).\n"
+        "  3. Lis attentivement la grille cyan 0..1000 sur l'image. Si un bouton ou champ est petit ou ambigu, appelle `pc_screenshot(region='x1,y1,x2,y2')` pour zoomer dessus (les graduations restent en coordonnées globales 0..1000).\n"
+        "  4. Exécute `pc_mouse(action='click', x=..., y=..., capture_after=true)` pour cliquer précisément au centre de l'élément, puis `pc_keyboard(action='type', text=..., press_enter=true, capture_after=true)` pour écrire et valider.\n"
+        "  5. VÉRIFIE toujours sur la capture retournée que l'état de l'interface a réellement changé (bon dossier ouvert, texte apparu, message envoyé). Si le clic est tombé à côté, ajuste (x, y) et réessaie.\n"
+        "- ANTIGRAVITY APP (fenêtre graphique Electron) :\n"
+        "  • Si l'utilisateur demande d'ouvrir Antigravity App et d'y entrer dans un projet/dossier ou d'envoyer un message : si elle est déjà dans `windows`, fais `hypr_windows(action='focus', target='antigravity')` (sinon `agent_dispatch(kind='antigravity')` + `pc_wait(seconds=2.5, capture_after=true)`), puis utilise `pc_screenshot` + `pc_mouse` + `pc_keyboard` pour cliquer sur le projet (barre latérale gauche ou sélecteur de projet en bas du champ de saisie), cliquer sur le champ « Ask anything… », saisir le message avec `press_enter=true` et vérifier sur la capture finale.\n"
+        "- Pour CHANGER LE MODÈLE ou L'EFFORT d'un agent CLI (`agy`, `claude`, `codex`, `copilot`, `opencode`), appelle TOUJOURS `agent_set_model(model=..., effort=..., agent_id=..., kind=...)`.\n"
+        "  • N'envoie JAMAIS `/set model` ni `/set effort` via `agent_send` : ces commandes N'EXISTENT PAS. Sur AGY CLI, la vraie commande est `/model <Nom Exact>` (gérée et vérifiée par `agent_set_model`).\n"
+        "  • Pour Antigravity App (GUI), si `agent_set_model` indique que c'est une app graphique, enchaîne avec `pc_screenshot` + `pc_mouse` sur le sélecteur de modèle en bas de la fenêtre Antigravity pour le changer réellement.\n"
         "  • Pour connaître les modèles exacts disponibles avant de répondre, appelle `agent_list_models`.\n"
         "- Pour changer de bureau (« va sur le bureau 2 », « bureau suivant »), appelle TOUJOURS `hypr_workspace(action='switch', workspace='2')`.\n"
         "- Pour déplacer/fermer/focus une fenêtre, appelle `hypr_windows`. Pour organiser tous les bureaux, `hypr_windows(action='organize')` ou `hypr_orchestrator`.\n"
         "- Pour connaître l'état réel du PC (volume, batterie, Wi-Fi, Bluetooth, audio, luminosité, RAM), appelle `system_state` ou `system_control(action='state')`.\n"
-        "- Si un outil échoue (`ok: false`), analyse l'erreur et essaie immédiatement une approche alternative fiable (`hypr_workspace`, `hypr_windows`, `system_control`, `run_shell` ou le bon outil ANO-GPT) avant de répondre.\n"
-        "- Simple lancement d'agent sans tâche (« ouvre codex ») → `agent_dispatch` avec `prompt=''` (CHAÎNE VIDE).\n"
+        "- Si un outil échoue (`ok: false`), analyse l'erreur et essaie immédiatement une approche alternative fiable (`pc_screenshot`/`pc_mouse`/`pc_keyboard`, `hypr_workspace`, `hypr_windows`, `system_control`, `run_shell`) avant de répondre.\n"
+        "- Simple lancement d'agent CLI sans tâche (« ouvre codex ») → `agent_dispatch` avec `prompt=''` (CHAÎNE VIDE).\n"
         "- Utilise l'historique pour résoudre les pronoms (« ferme-le », « renvoie-le sur le bureau 2 »).\n"
-        "- Réponds en français, court, clair et 100 % factuel d'après les résultats réels des outils."
+        "- Réponds en français, court, clair et 100 % factuel d'après ce que tu as réellement exécuté et observé."
     )
 
     contents = []
@@ -4282,61 +5078,90 @@ def commander(prompt, default_cwd="", stream=False):
     contents.append({"role": "user", "parts": [{"text": user_turn_txt}]})
 
     tool_decls = _select_tool_declarations(prompt, hist)
-    ctx_state = {"agents_by_id": {a["id"]: a for a in snap["agents"]}, "default_cwd": default_cwd}
+    ctx_state = {
+        "agents_by_id": {a["id"]: a for a in snap["agents"]},
+        "default_cwd": default_cwd,
+        "stream": bool(stream),
+        "overlay_hidden": False,
+        "keep_overlay_closed": False,
+        "pending_images": [],
+    }
     executed = []
     reply = ""
-    deadline = time.monotonic() + 75.0
+    deadline = time.monotonic() + 140.0
 
-    for _round in range(5):
-        if time.monotonic() > deadline:
-            reply = reply or "Délai maximal atteint après les actions exécutées."
-            break
-        if stream:
-            _emit_stream({"event": "status", "text": "Réflexion Katana AI…" if _round == 0 else "Synthèse des résultats…"})
-        model_content, err = call_gemini_tools(api_key, system, contents, tool_decls)
-        if not model_content:
-            if executed:
-                reply = f"Actions exécutées, mais synthèse interrompue ({err})."
+    try:
+        for _round in range(14):
+            if time.monotonic() > deadline:
+                reply = reply or "Délai maximal atteint après les actions exécutées."
                 break
-            res = {"ok": False, "reply": f"Erreur Commandant IA : {err}", "executed": executed}
             if stream:
-                _emit_stream({"event": "done", **res})
-            return res
+                _emit_stream({"event": "status", "text": "Réflexion Katana AI…" if _round == 0 else "Analyse visuelle & étape suivante…"})
+            model_content, err = call_gemini_tools(api_key, system, contents, tool_decls)
+            if not model_content:
+                if executed:
+                    reply = f"Actions exécutées, mais synthèse interrompue ({err})."
+                    break
+                res = {"ok": False, "reply": f"Erreur Commandant IA : {err}", "executed": executed}
+                if stream:
+                    _emit_stream({"event": "done", **res})
+                return res
 
-        parts = model_content.get("parts") or []
-        fcalls = [p["functionCall"] for p in parts if isinstance(p, dict) and "functionCall" in p]
-        text_parts = [str(p.get("text") or "").strip() for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
-        if text_parts:
-            reply = "\n".join(text_parts)
+            parts = model_content.get("parts") or []
+            fcalls = [p["functionCall"] for p in parts if isinstance(p, dict) and "functionCall" in p]
+            text_parts = [str(p.get("text") or "").strip() for p in parts if isinstance(p, dict) and p.get("text") and not p.get("thought")]
+            if text_parts:
+                reply = "\n".join(text_parts)
 
-        if not fcalls:
-            break
+            if not fcalls:
+                break
 
-        # Conserver le tour exact du modèle (y compris thoughtSignature pour Gemini 2.5/3.x)
-        contents.append(model_content)
-        resp_parts = []
-        for fc in fcalls[:8]:
-            fname = str(fc.get("name") or "")
-            fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
-            if stream:
-                _emit_stream({"event": "tool_start", "name": fname, "label": _friendly_tool_start(fname, fargs)})
-            try:
-                ok, out, btype, blabel = _execute_commander_call(fname, fargs, ctx_state)
-            except SystemExit:
-                ok, out, btype, blabel = False, f"Échec {fname}", fname, f"Échec {fname}"
-            except Exception as exc:  # noqa: BLE001
-                ok, out, btype, blabel = False, clip(str(exc), 220), fname, f"Erreur {fname}"
-            badge = {"type": btype, "ok": bool(ok), "label": blabel, **_extract_badge_meta(fname, fargs)}
-            executed.append(badge)
-            if stream:
-                _emit_stream({"event": "tool_done", **badge})
-            resp_parts.append({
-                "functionResponse": {
-                    "name": fname,
-                    "response": {"ok": bool(ok), "result": clip(out, 1200)},
-                }
-            })
-        contents.append({"role": "user", "parts": resp_parts})
+            # Conserver le tour exact du modèle (y compris thoughtSignature pour Gemini 2.5/3.x)
+            contents.append(model_content)
+            resp_parts = []
+            ctx_state["pending_images"] = []
+            for fc in fcalls[:8]:
+                fname = str(fc.get("name") or "")
+                fargs = fc.get("args") if isinstance(fc.get("args"), dict) else {}
+                if stream:
+                    _emit_stream({"event": "tool_start", "name": fname, "label": _friendly_tool_start(fname, fargs)})
+                try:
+                    ok, out, btype, blabel = _execute_commander_call(fname, fargs, ctx_state)
+                except SystemExit:
+                    ok, out, btype, blabel = False, f"Échec {fname}", fname, f"Échec {fname}"
+                except Exception as exc:  # noqa: BLE001
+                    ok, out, btype, blabel = False, clip(str(exc), 220), fname, f"Erreur {fname}"
+                badge = {"type": btype, "ok": bool(ok), "label": blabel, **_extract_badge_meta(fname, fargs)}
+                executed.append(badge)
+                if stream:
+                    _emit_stream({"event": "tool_done", **badge})
+                resp_parts.append({
+                    "functionResponse": {
+                        "name": fname,
+                        "response": {"ok": bool(ok), "result": clip(out, 1400)},
+                    }
+                })
+
+            # Injecter la ou les captures d'écran produites par ce tour directement dans la vision Gemini
+            pending_imgs = ctx_state.pop("pending_images", [])
+            if pending_imgs:
+                _prune_old_images(contents, keep=1)
+                for img_item in pending_imgs[-2:]:
+                    resp_parts.append({
+                        "inlineData": {
+                            "mimeType": img_item.get("mimeType", "image/jpeg"),
+                            "data": img_item["data"],
+                        }
+                    })
+                resp_parts.append({
+                    "text": (
+                        "Voici la capture d'écran actuelle. Les coordonnées sont en repère normalisé 0..1000 "
+                        "(X gauche→droite, Y haut→bas, repères cyan en bordure). Analyse l'image avant la prochaine action."
+                    )
+                })
+            contents.append({"role": "user", "parts": resp_parts})
+    finally:
+        _restore_agentos_overlay(ctx_state)
 
     if not reply:
         if executed:

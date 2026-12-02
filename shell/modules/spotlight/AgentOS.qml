@@ -81,6 +81,7 @@ Item {
     property string modelFilterText: ""
     property var chatHistory: [] // [{ role: "user"|"ai", text: "", executed: [] }]
     property bool aiThinking: false
+    property bool aiHiddenOverlay: false
     property string aiStreamStatus: ""
     property var aiStreamBadges: []
     property bool aiDoneReceived: false
@@ -615,6 +616,7 @@ Item {
         chatHistory = next;
         viewTab = 2;
         aiThinking = true;
+        aiHiddenOverlay = false;
         aiDoneReceived = false;
         aiStreamStatus = I18n.tr("Analyse de ta flotte…");
         aiStreamBadges = [];
@@ -632,6 +634,11 @@ Item {
             commanderProc.running = false;
         aiThinking = false;
         aiDoneReceived = true;
+        if (aiHiddenOverlay) {
+            aiHiddenOverlay = false;
+            if (screenState)
+                screenState.agentos = true;
+        }
         const next = chatHistory.slice(-18);
         next.push({
             role: "ai",
@@ -1082,7 +1089,18 @@ Item {
                 } catch (e) {
                     return;
                 }
-                if (ev.event === "status") {
+                if (ev.event === "overlay_hide") {
+                    if (root.screenState && root.screenState.agentos) {
+                        root.aiHiddenOverlay = true;
+                        root.screenState.agentos = false;
+                    }
+                } else if (ev.event === "overlay_show") {
+                    if (root.aiHiddenOverlay) {
+                        root.aiHiddenOverlay = false;
+                        if (root.screenState)
+                            root.screenState.agentos = true;
+                    }
+                } else if (ev.event === "status") {
                     root.aiStreamStatus = ev.text || "";
                 } else if (ev.event === "tool_start") {
                     root.aiStreamStatus = ev.label || ev.name || "";
@@ -1101,6 +1119,11 @@ Item {
                     root.aiDoneReceived = true;
                     root.aiThinking = false;
                     root.aiStreamStatus = "";
+                    if (root.aiHiddenOverlay) {
+                        root.aiHiddenOverlay = false;
+                        if (root.screenState)
+                            root.screenState.agentos = true;
+                    }
                     const next = root.chatHistory.slice(-18);
                     next.push({
                         role: "ai",
@@ -1113,6 +1136,11 @@ Item {
             }
         }
         onExited: {
+            if (root.aiHiddenOverlay) {
+                root.aiHiddenOverlay = false;
+                if (root.screenState)
+                    root.screenState.agentos = true;
+            }
             if (root.aiThinking && !root.aiDoneReceived) {
                 root.aiThinking = false;
                 root.aiStreamStatus = "";
@@ -4001,7 +4029,7 @@ Item {
                                     font.letterSpacing: 0.65
                                 }
                                 StyledText {
-                                    text: I18n.tr("Pilote tous tes agents + tout ton PC (apps, réglages, musique, web, fichiers) avec la mémoire d'ANO-GPT")
+                                    text: I18n.tr("Pilote tes agents + tout ton PC (vision écran, curseur, clavier, apps, réglages, web) avec la mémoire d'ANO-GPT")
                                     color: root.fgDim
                                     font.pointSize: 7.8
                                 }

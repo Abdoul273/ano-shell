@@ -59,6 +59,10 @@ def test_native_tool_declarations_valid_for_gemini():
         "hypr_windows",
         "shell_control",
         "system_control",
+        "pc_screenshot",
+        "pc_mouse",
+        "pc_keyboard",
+        "pc_wait",
         "run_shell",
         "agent_dispatch",
         "agent_set_model",
@@ -352,3 +356,65 @@ def test_broadcast_and_stop_all_working(monkeypatch):
     st = mod.stop_all_working()
     assert st["ok"] is True and st["stopped"] == 1
     assert killed[0][0] == 99901
+
+
+def test_computer_use_coords_grid_prune_and_antigravity_guard(tmp_path, monkeypatch):
+    import base64
+    import io
+
+    from PIL import Image
+
+    mod = _load_agents()
+
+    # Conversion bidirectionnelle 0..1000 <-> pixels logiques (HiDPI + offset moniteur)
+    mon = {"name": "eDP-1", "x": 100, "y": 50, "width": 3840, "height": 2160, "scale": 2.0, "logical_w": 1920, "logical_h": 1080}
+    px, py = mod._norm_to_px(500, 500, mon)
+    assert abs(px - (100 + 960)) <= 1
+    assert abs(py - (50 + 540)) <= 1
+    nx, ny = mod._px_to_norm(px, py, mon)
+    assert abs(nx - 500) <= 1 and abs(ny - 500) <= 1
+
+    # Zone zoom valide / invalide
+    assert mod._parse_norm_region("100, 200, 500, 600") == (100.0, 200.0, 500.0, 600.0)
+    assert mod._parse_norm_region("100,200,105,205") is None
+
+    # Rendu capture avec grille et zoom (JPEG valide)
+    img = Image.new("RGB", (1920, 1080), (24, 28, 40))
+    raw_buf = io.BytesIO()
+    img.save(raw_buf, format="JPEG")
+    b64, size = mod._render_screenshot_b64(raw_buf.getvalue(), grid=True, region=(0.0, 0.0, 500.0, 500.0))
+    assert size is not None and size[0] <= 1280
+    decoded = base64.b64decode(b64)
+    assert decoded[:2] == b"\xff\xd8"
+
+    # Élagage des vieilles captures dans l'historique Gemini
+    contents = [
+        {"role": "user", "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": "img1"}}]},
+        {"role": "user", "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": "img2"}}]},
+        {"role": "user", "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": "img3"}}]},
+    ]
+    mod._prune_old_images(contents, keep=1)
+    assert "text" in contents[0]["parts"][0]
+    assert "text" in contents[1]["parts"][0]
+    assert "inlineData" in contents[2]["parts"][0]
+
+    # Antigravity App : agent_dispatch ne prétend plus avoir envoyé le message, et guide vers pc_screenshot
+    focused = []
+    monkeypatch.setattr(mod, "_find_hypr_window", lambda t: {"address": "0xabc", "class": "antigravity"})
+    monkeypatch.setattr(mod, "_hypr_dispatch", lambda lua="", leg="": (focused.append(leg) or (True, "ok")))
+    ok, out, btype, _lbl = mod._execute_commander_call(
+        "agent_dispatch",
+        {"kind": "antigravity", "cwd": str(tmp_path), "prompt": "salut"},
+        {"agents_by_id": {}, "default_cwd": str(tmp_path)},
+    )
+    assert ok is True and btype == "dispatch"
+    assert focused == ["focuswindow address:0xabc"]
+    assert "pc_screenshot" in out and "PAS encore" in out
+
+    # Résolution automatique YDOTOOL_SOCKET
+    fake_sock = tmp_path / ".ydotool_socket"
+    fake_sock.write_text("", encoding="utf-8")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.delenv("YDOTOOL_SOCKET", raising=False)
+    env = mod._input_env()
+    assert env.get("YDOTOOL_SOCKET") == str(fake_sock)
