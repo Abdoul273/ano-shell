@@ -15,11 +15,13 @@ Architecture hybride fiable (2026-11) :
     et Hyprland standard) puis tape le texte (wtype, repli wl-copy + Ctrl+V ydotool).
 """
 
+import array
 import asyncio
-import audioop
 import base64
 import io
 import json
+import math
+import operator
 import os
 import re
 import shutil
@@ -30,6 +32,11 @@ import urllib.error
 import urllib.request
 import wave
 from pathlib import Path
+
+try:
+    import audioop
+except ImportError:  # Python 3.13+ sans audioop-lts
+    audioop = None
 
 HOME = Path.home()
 CONFIG = HOME / ".config/ano-dictate/config.json"
@@ -52,6 +59,57 @@ CHUNK = RATE * 2 * CHUNK_MS // 1000
 END_SILENCE_MS = 950
 MAX_TURN_MS = 20_000
 PREROLL = 5
+
+TERMINAL_CLASSES = {
+    "kitty",
+    "foot",
+    "footclient",
+    "alacritty",
+    "wezterm",
+    "org.wezfurlong.wezterm",
+    "ghostty",
+    "com.mitchellh.ghostty",
+    "konsole",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "xterm",
+    "urxvt",
+    "st",
+    "rio",
+    "tilix",
+    "terminator",
+    "xfce4-terminal",
+}
+
+
+def pcm16_rms_int(pcm: bytes | bytearray | memoryview) -> int:
+    """Calcule le RMS PCM16 signé little-endian [0..32768] sans dépendre d'audioop."""
+    nbytes = len(pcm)
+    if nbytes < 2:
+        return 0
+    even = nbytes & ~1
+    samples = array.array("h")
+    samples.frombytes(memoryview(pcm)[:even])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    count = len(samples)
+    if count == 0:
+        return 0
+    sum_sq = sum(map(operator.mul, samples, samples))
+    return int(math.sqrt(sum_sq / count))
+
+
+def _input_env() -> dict[str, str]:
+    """Environnement Wayland/Hyprland/ydotool complet (résout YDOTOOL_SOCKET)."""
+    env = dict(os.environ)
+    rd = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env.setdefault("XDG_RUNTIME_DIR", rd)
+    if not env.get("YDOTOOL_SOCKET"):
+        for cand in (f"{rd}/.ydotool_socket", "/tmp/.ydotool_socket"):
+            if os.path.exists(cand):
+                env["YDOTOOL_SOCKET"] = cand
+                break
+    return env
 
 
 def load_config() -> dict:
@@ -86,19 +144,30 @@ def emit(**msg) -> None:
     sys.stdout.flush()
 
 
-def active_window() -> str:
+def active_window_info() -> dict:
     try:
         out = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2, check=False)
-        return json.loads(out.stdout or "{}").get("address", "") or ""
+        data = json.loads(out.stdout or "{}")
+        if not isinstance(data, dict):
+            return {"address": "", "class": "", "xwayland": False}
+        return {
+            "address": str(data.get("address") or ""),
+            "class": str(data.get("class") or "").lower(),
+            "xwayland": bool(data.get("xwayland", False)),
+        }
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return ""
+        return {"address": "", "class": "", "xwayland": False}
+
+
+def active_window() -> str:
+    return active_window_info().get("address", "")
 
 
 def tidy(text: str) -> str:
     text = " ".join(str(text or "").split())
     text = re.sub(r"^\s*\[(?:SILENCE|BRUIT|INAUDIBLE|VIDE)\]\s*$", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s+([,.])", r"\1", text)
-    text = re.sub(r"\s*([?!:;])", "\u202f\\1", text)
+    text = text.replace("\u202f", " ").replace("\u00a0", " ")
     return text.strip()
 
 
@@ -117,7 +186,7 @@ def transcribe_pcm_sync(pcm: bytes, cfg: dict) -> tuple[str, str]:
     if not pcm or len(pcm) < RATE // 2:  # < 0.25 s
         return "", ""
     # Vérifier qu'il y a un minimum de signal audio
-    if audioop.rms(pcm, 2) < 40:
+    if pcm16_rms_int(pcm) < 35:
         return "", ""
     api_key = cfg.get("api_key", "")
     if not api_key:
@@ -187,21 +256,120 @@ def focus_window(window: str) -> None:
         )
 
 
-def insert(text: str, window: str, how: str) -> None:
-    time.sleep(0.22)  # laisser la goutte rendre le focus clavier
-    focus_window(window)
-    time.sleep(0.12)
-    if (
-        how == "type"
-        and shutil.which("wtype")
-        and subprocess.run(["wtype", "-d", "3", "--", text], capture_output=True, check=False).returncode == 0
-    ):
-        return
-    if shutil.which("wl-copy"):
-        subprocess.run(["wl-copy", "--", text], check=False)
-        time.sleep(0.08)
+def _wl_copy_nonblocking(text: str, env: dict[str, str]) -> bool:
+    """Copie un texte dans le presse-papiers Wayland sans jamais bloquer."""
+    if not shutil.which("wl-copy"):
+        return False
+    try:
+        proc = subprocess.Popen(
+            ["wl-copy"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write(text.encode("utf-8"))
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+        time.sleep(0.06)
+        return True
+    except OSError:
+        return False
+
+
+def _wl_paste_text(env: dict[str, str]) -> str | None:
+    if not shutil.which("wl-paste"):
+        return None
+    try:
+        r = subprocess.run(
+            ["wl-paste", "--no-newline", "--type", "text/plain"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+            env=env,
+        )
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _paste_via_clipboard(text: str, is_terminal: bool, env: dict[str, str]) -> bool:
+    """Colle via wl-copy + ydotool (compatible Wayland, XWayland/Antigravity/Electron et terminaux)."""
+    prev_clip = _wl_paste_text(env)
+    if not _wl_copy_nonblocking(text, env):
+        return False
+    # 29 = Ctrl gauche, 42 = Maj gauche, 47 = V
+    keys = ["29:1", "42:1", "47:1", "47:0", "42:0", "29:0"] if is_terminal else ["29:1", "47:1", "47:0", "29:0"]
+    pasted = False
     if shutil.which("ydotool"):
-        subprocess.run(["ydotool", "key", "29:1", "47:1", "47:0", "29:0"], capture_output=True, check=False)
+        try:
+            r = subprocess.run(
+                ["ydotool", "key", *keys],
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+                env=env,
+            )
+            pasted = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pasted = False
+    if not pasted and shutil.which("wtype"):
+        wcmd = ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"] if is_terminal else ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+        try:
+            r = subprocess.run(wcmd, capture_output=True, timeout=2.5, check=False, env=env)
+            pasted = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pasted = False
+    if pasted and prev_clip is not None and prev_clip != text:
+        time.sleep(0.45)
+        _wl_copy_nonblocking(prev_clip, env)
+    return pasted
+
+
+def insert(text: str, window: str | dict, how: str) -> None:
+    env = _input_env()
+    win_info = window if isinstance(window, dict) else {"address": str(window or ""), "class": "", "xwayland": False}
+    addr = win_info.get("address", "")
+    time.sleep(0.26)  # laisser la goutte rendre le focus clavier
+    if addr:
+        focus_window(addr)
+        time.sleep(0.14)
+    # Compléter class / xwayland depuis la fenêtre effectivement focalisée
+    cur = active_window_info()
+    cls = (win_info.get("class") or cur.get("class") or "").lower()
+    is_xwayland = bool(win_info.get("xwayland") or cur.get("xwayland"))
+    is_terminal = cls in TERMINAL_CLASSES
+
+    # Sur XWayland (Antigravity, Electron, Chrome X11), wtype échoue silencieusement (rc=0) :
+    # utiliser directement le collage presse-papiers + ydotool (Ctrl+V / Ctrl+Shift+V).
+    prefer_paste = how != "type" or is_xwayland or is_terminal or ("\n" in text)
+    if not prefer_paste and shutil.which("wtype"):
+        try:
+            r = subprocess.run(
+                ["wtype", "-d", "3", "--", text],
+                capture_output=True,
+                timeout=max(4.0, len(text) * 0.02 + 2.0),
+                check=False,
+                env=env,
+            )
+            if r.returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    if _paste_via_clipboard(text, is_terminal=is_terminal, env=env):
+        return
+
+    # Dernier repli : wtype direct si ydotool/wl-copy indisponibles
+    if shutil.which("wtype"):
+        subprocess.run(["wtype", "-d", "3", "--", text], capture_output=True, check=False, env=env)
 
 
 class Dictation:
@@ -269,10 +437,10 @@ class Dictation:
                     break
                 if len(all_buf) < RATE * 2 * 45:  # plafond 45 s de sécurité
                     all_buf.extend(pcm)
-                rms = audioop.rms(pcm, 2) / 32768.0
+                rms = pcm16_rms_int(pcm) / 32768.0
                 emit(stage="level", v=round(min(1.0, rms * 14.0), 3))
                 # Seuil sensible et adaptatif (capte même un micro portable calme)
-                loud = rms > max(0.0045, noise * 2.1)
+                loud = rms > max(0.0040, noise * 2.1)
                 if not in_turn:
                     if not loud:
                         noise = noise * 0.94 + rms * 0.06
@@ -374,10 +542,19 @@ async def main() -> int:
         print("RÉSULTAT :", text or "")
         return 0
 
-    window = "" if stdout_only else active_window()
+    win_info = {"address": "", "class": "", "xwayland": False} if stdout_only else active_window_info()
+    if shutil.which("pw-cat"):
+        rec_cmd = [
+            "pw-cat", "--record", "--raw", "--rate", str(RATE), "--channels", "1", "--format", "s16",
+            "--latency", f"{CHUNK_MS}ms", "--media-role", "Communication", "-",
+        ]
+    else:
+        rec_cmd = [
+            "pw-record", "--raw", "--rate", str(RATE), "--channels", "1", "--format", "s16",
+            "--latency", f"{CHUNK_MS}ms", "--media-role", "Communication", "-",
+        ]
     rec = await asyncio.create_subprocess_exec(
-        "pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16",
-        "--latency", f"{CHUNK_MS}ms", "--media-role", "Communication", "-",
+        *rec_cmd,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
 
@@ -396,7 +573,7 @@ async def main() -> int:
             rec.terminate()
     emit(stage="done", text=text or "")
     if text and not stdout_only:
-        insert(text, window, cfg["insert"])
+        insert(text, win_info, cfg["insert"])
     return 0
 
 

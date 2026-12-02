@@ -88,9 +88,12 @@ Item {
     property bool aiDoneReceived: false
     property bool voiceDocked: false
     property bool voiceHiddenOverlay: false
+    readonly property bool voiceSceneOpen: Agents.voiceActive && !root.voiceDocked
     property bool termAutoScroll: true
     property bool sendingDirect: false
     property bool dictating: false
+    property string dictTarget: "dock" // "dock" | "direct" | "swarm"
+    property string dictPrefix: ""
     property string toastMsg: ""
 
     // ── Canvas Pan/Zoom, Conflits & Persistance ──
@@ -240,6 +243,41 @@ Item {
         Quickshell.execDetached([root.agentsBin, "history-clear"]);
     }
 
+    function _resolveDictTarget(): string {
+        if (!voiceSceneOpen && viewTab === 1 && !!selectedAgent && directReplyInput.activeFocus)
+            return "direct";
+        if (!voiceSceneOpen && viewTab === 3 && swarmInput.activeFocus)
+            return "swarm";
+        if (dockInput.activeFocus)
+            return "dock";
+        if (!voiceSceneOpen && viewTab === 1 && !!selectedAgent)
+            return "direct";
+        if (!voiceSceneOpen && viewTab === 3)
+            return "swarm";
+        return "dock";
+    }
+
+    function _applyDictText(spoken: string, focusAfter: bool): void {
+        const piece = String(spoken || "").trim();
+        if (!piece)
+            return;
+        const base = String(dictPrefix || "").trim();
+        const combined = base ? `${base} ${piece}` : piece;
+        if (dictTarget === "direct" && !voiceSceneOpen && viewTab === 1 && !!selectedAgent) {
+            directReplyInput.text = combined;
+            if (focusAfter)
+                directReplyInput.forceActiveFocus();
+        } else if (dictTarget === "swarm" && !voiceSceneOpen && viewTab === 3) {
+            swarmInput.text = combined;
+            if (focusAfter)
+                swarmInput.forceActiveFocus();
+        } else {
+            dockInput.text = combined;
+            if (focusAfter)
+                dockInput.forceActiveFocus();
+        }
+    }
+
     function toggleDictation(): void {
         if (dictating) {
             if (dictProc.running)
@@ -247,6 +285,11 @@ Item {
             dictating = false;
             return;
         }
+        if (Agents.voiceActive && Agents.voiceMicOn)
+            Agents.setVoiceMic(false);
+        dictTarget = _resolveDictTarget();
+        dictPrefix = dictTarget === "direct" ? directReplyInput.text
+            : (dictTarget === "swarm" ? swarmInput.text : dockInput.text);
         dictating = true;
         flashToast(I18n.tr("Écoute micro… reclique pour valider"));
         dictProc.running = true;
@@ -751,7 +794,7 @@ Item {
                 viewTab = 2;
                 return;
             }
-            if (Agents.voiceActive && Agents.voiceConnected && !root.voiceDocked) {
+            if (Agents.voiceActive) {
                 Agents.sendVoiceText(msg);
                 return;
             }
@@ -1035,29 +1078,14 @@ Item {
                     return;
                 }
                 if (m.stage === "text" && m.text) {
-                    if (root.viewTab === 1)
-                        directReplyInput.text = m.text;
-                    else if (root.viewTab === 3)
-                        swarmInput.text = m.text;
-                    else
-                        dockInput.text = m.text;
+                    root._applyDictText(m.text, false);
                 } else if (m.stage === "state" && m.state === "erreur") {
                     root.dictating = false;
                     root.flashToast("✕ " + (m.detail || I18n.tr("Erreur micro")));
                 } else if (m.stage === "done") {
                     root.dictating = false;
-                    if (m.text) {
-                        if (root.viewTab === 1) {
-                            directReplyInput.text = m.text;
-                            directReplyInput.forceActiveFocus();
-                        } else if (root.viewTab === 3) {
-                            swarmInput.text = m.text;
-                            swarmInput.forceActiveFocus();
-                        } else {
-                            dockInput.text = m.text;
-                            dockInput.forceActiveFocus();
-                        }
-                    }
+                    if (m.text)
+                        root._applyDictText(m.text, true);
                 }
             }
         }
@@ -1639,7 +1667,7 @@ Item {
                             id: vTab
 
                             required property var modelData
-                            readonly property bool active: root.viewTab === modelData.idx
+                            readonly property bool active: !root.voiceSceneOpen && root.viewTab === modelData.idx
                             readonly property color tCol: modelData.idx === 2 ? root.aiTint : root.leadTint
 
                             width: vTabRow.implicitWidth + 18
@@ -1679,7 +1707,11 @@ Item {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: root.viewTab = vTab.modelData.idx
+                                onClicked: {
+                                    if (root.voiceSceneOpen)
+                                        root.voiceDocked = true;
+                                    root.viewTab = vTab.modelData.idx;
+                                }
                             }
                         }
                     }
@@ -2323,7 +2355,7 @@ Item {
                 id: canvasView
 
                 anchors.fill: parent
-                visible: root.viewTab === 0
+                visible: !root.voiceSceneOpen && root.viewTab === 0
 
                 Rectangle {
                     anchors.fill: parent
@@ -3321,7 +3353,7 @@ Item {
             // ════════════════ VUE 1 : COCKPIT, INSPECTEUR & CHAT DIRECT AGENT ════════════════
             Row {
                 anchors.fill: parent
-                visible: root.viewTab === 1
+                visible: !root.voiceSceneOpen && root.viewTab === 1
                 spacing: 12
 
                 // Flotte gauche
@@ -4419,7 +4451,7 @@ Item {
             // ════════════════ VUE 2 : COMMANDANT IA (KATANA AI CHEF D'ORCHESTRE) ════════════════
             Rectangle {
                 anchors.fill: parent
-                visible: root.viewTab === 2
+                visible: !root.voiceSceneOpen && root.viewTab === 2
                 radius: 20
                 color: Qt.alpha(root.fg, 0.04)
                 border.width: 0.6
@@ -5003,7 +5035,7 @@ Item {
             // ════════════════ VUE 3 : ESCOUADE (SWARM DISPATCH & PROJETS) ════════════════
             Row {
                 anchors.fill: parent
-                visible: root.viewTab === 3
+                visible: !root.voiceSceneOpen && root.viewTab === 3
                 spacing: 12
 
                 Rectangle {
@@ -5589,14 +5621,20 @@ Item {
                 readonly property bool isListening: Agents.voicePhase === "listening" || (Agents.voiceMicOn && Agents.voicePhase === "idle")
                 readonly property bool isError: Agents.voicePhase === "error" || Agents.voiceError.length > 0
                 readonly property bool animActive: Motion.enabled && root.shown && visible
+                readonly property var recentTurns: root.chatHistory.slice(-6)
+                readonly property var lastTurn: recentTurns.length > 0 ? recentTurns[recentTurns.length - 1] : null
+                readonly property bool showPartialUser: Agents.voicePartialUser.length > 0
+                    && !(lastTurn && lastTurn.role === "user" && String(lastTurn.text || "").trim() === Agents.voicePartialUser.trim())
+                readonly property bool showPartialAssistant: Agents.voicePartialAssistant.length > 0
+                    && !(lastTurn && lastTurn.role !== "user" && String(lastTurn.text || "").trim() === Agents.voicePartialAssistant.trim())
 
-                visible: Agents.voiceActive && !root.voiceDocked
+                visible: root.voiceSceneOpen
                 anchors.fill: parent
-                z: 32
+                z: 10
                 radius: 20
-                color: Qt.alpha(Colours.palette.m3surface, Colours.light ? 0.88 : 0.78)
+                color: Qt.alpha(root.fg, Colours.light ? 0.035 : 0.045)
                 border.width: 0.8
-                border.color: Qt.alpha(phaseTint, 0.45)
+                border.color: Qt.alpha(phaseTint, 0.42)
                 clip: true
 
                 // Halo supérieur aurore réactif à la phase vocale
@@ -6234,9 +6272,97 @@ Item {
                                         }
                                     }
 
+                                    // Fil récent de la conversation (Voix + Texte unifiés, sans superposition)
+                                    Repeater {
+                                        model: voiceLiveScene.recentTurns
+
+                                        Item {
+                                            id: vHistWrap
+
+                                            required property var modelData
+                                            readonly property bool isUser: modelData.role === "user"
+
+                                            width: voiceFeedCol.width
+                                            height: isUser ? vHistUserBox.height : vHistAiBox.height
+
+                                            Rectangle {
+                                                id: vHistUserBox
+
+                                                visible: vHistWrap.isUser
+                                                anchors.right: parent.right
+                                                width: Math.min(Math.round(parent.width * 0.85), vHistUserTxt.implicitWidth + 26)
+                                                height: vHistUserTxt.implicitHeight + 16
+                                                radius: 14
+                                                color: Qt.alpha("#38bdf8", 0.13)
+                                                border.width: 0.5
+                                                border.color: Qt.alpha("#38bdf8", 0.36)
+
+                                                StyledText {
+                                                    id: vHistUserTxt
+
+                                                    anchors.centerIn: parent
+                                                    width: Math.min(implicitWidth, Math.round(voiceFeedCol.width * 0.85) - 26)
+                                                    wrapMode: Text.Wrap
+                                                    text: vHistWrap.modelData.text ?? ""
+                                                    color: root.fg
+                                                    font.pointSize: 8.5
+                                                    font.weight: Font.Medium
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                id: vHistAiBox
+
+                                                visible: !vHistWrap.isUser
+                                                width: parent.width
+                                                height: vHistAiCol.implicitHeight + 18
+                                                radius: 15
+                                                color: Qt.alpha(root.aiTint, 0.08)
+                                                border.width: 0.5
+                                                border.color: Qt.alpha(root.aiTint, 0.26)
+
+                                                Column {
+                                                    id: vHistAiCol
+
+                                                    anchors.fill: parent
+                                                    anchors.margins: 9
+                                                    spacing: 4
+
+                                                    Row {
+                                                        spacing: 5
+
+                                                        MaterialIcon {
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            text: vHistWrap.modelData.source === "voice" ? "graphic_eq" : "auto_awesome"
+                                                            color: root.aiTint
+                                                            fontStyle: Tokens.font.icon.size(12).build()
+                                                            fill: 1
+                                                        }
+                                                        StyledText {
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            text: "Katana AI"
+                                                            color: root.aiTint
+                                                            font.pointSize: 7.1
+                                                            font.weight: Font.Black
+                                                        }
+                                                    }
+
+                                                    StyledText {
+                                                        width: parent.width
+                                                        wrapMode: Text.Wrap
+                                                        textFormat: Text.MarkdownText
+                                                        text: vHistWrap.modelData.text ?? ""
+                                                        color: root.fg
+                                                        font.pointSize: 8.9
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     // Sous-titre utilisateur en streaming
                                     Rectangle {
-                                        visible: Agents.voicePartialUser.length > 0
+                                        visible: voiceLiveScene.showPartialUser
                                         anchors.right: parent.right
                                         width: Math.min(Math.round(parent.width * 0.85), vUserTxt.implicitWidth + 28)
                                         height: vUserTxt.implicitHeight + 18
@@ -6260,7 +6386,7 @@ Item {
 
                                     // Sous-titre réponse Katana en streaming mot-à-mot
                                     Rectangle {
-                                        visible: Agents.voicePartialAssistant.length > 0
+                                        visible: voiceLiveScene.showPartialAssistant
                                         width: parent.width
                                         height: vAiCol.implicitHeight + 22
                                         radius: 16
@@ -6305,9 +6431,9 @@ Item {
                                         }
                                     }
 
-                                    // Invitation douce quand aucun sous-titre encore reçu
+                                    // Invitation douce quand aucun échange ni sous-titre
                                     Column {
-                                        visible: Agents.voicePartialUser.length === 0 && Agents.voicePartialAssistant.length === 0 && Agents.voiceActiveTools.length === 0
+                                        visible: voiceLiveScene.recentTurns.length === 0 && !voiceLiveScene.showPartialUser && !voiceLiveScene.showPartialAssistant && Agents.voiceActiveTools.length === 0
                                         width: parent.width
                                         topPadding: 34
                                         spacing: 8
@@ -6808,7 +6934,7 @@ Item {
                             width: parent.width
                             elide: Text.ElideRight
                             text: root.dockTarget === "ai"
-                                ? (Agents.voiceActive && !root.voiceDocked
+                                ? (Agents.voiceActive
                                     ? I18n.tr("Écrire dans la session Katana Live (Voix + Texte unifiés)…")
                                     : I18n.tr("Parle à Katana AI : « Dis à AGY CLI de… », « Lance Codex sur… »"))
                                 : root.dockTarget === "all"

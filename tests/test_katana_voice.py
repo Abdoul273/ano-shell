@@ -774,3 +774,99 @@ def test_barge_in_via_set_mic_zombie_reap_and_overlay_relay(tmp_path):
     asyncio.run(_scenario())
 
 
+def test_pipewire_raw_flags_and_ano_gpt_live_config(monkeypatch, tmp_path):
+    """Garantit `--raw` sur PipeWire (capture + lecture) et la config Live alignée ANO-GPT."""
+    mod = _load_voice()
+
+    spawned: list[list[str]] = []
+
+    class _DummyProc:
+        stdin = None
+        stderr = None
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+    def _fake_popen(cmd, **kw):
+        spawned.append(list(cmd))
+        return _DummyProc()
+
+    monkeypatch.setattr(mod.subprocess, "Popen", _fake_popen)
+    player = mod.AudioPlayer(mute=False)
+    player._spawn_proc()
+    assert spawned and "--playback" in spawned[0] and "--raw" in spawned[0]
+
+    mic_cmds: list[list[str]] = []
+
+    async def _fake_exec(*cmd, **kw):
+        mic_cmds.append(list(cmd))
+        return _DummyProc()
+
+    monkeypatch.setattr(mod.asyncio, "create_subprocess_exec", _fake_exec)
+    eng = mod.VoiceEngine(
+        cfg={"api_key": "k", "models": list(mod.DEFAULT_MODELS), "language": "fr-FR"},
+        bridge=mod.AgentsBridge(module=SimpleNamespace()),
+        session_store=mod.SessionStore(tmp_path / "s.json"),
+        player=mod.AudioPlayer(mute=True),
+        emit_fn=lambda _: None,
+    )
+    asyncio.run(eng._start_mic_process())
+    assert mic_cmds and "--record" in mic_cmds[0] and "--raw" in mic_cmds[0]
+
+    live_cfg = eng._build_live_config("models/gemini-3.8-live")
+    assert live_cfg.response_modalities == ["AUDIO"]
+    assert live_cfg.realtime_input_config is not None
+    eng.shutdown()
+
+
+def test_dictate_raw_and_xwayland_insert(monkeypatch):
+    """Vérifie le PCM raw et le collage presse-papiers + ydotool sur XWayland / terminaux."""
+    dict_path = ROOT / "bin" / "ano-dictate"
+    loader = importlib.machinery.SourceFileLoader("ano_dictate_under_test", str(dict_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    dmod = importlib.util.module_from_spec(spec)
+    loader.exec_module(dmod)
+
+    assert dmod.tidy("Bonjour , test 14:30 https://a.b ?") == "Bonjour, test 14:30 https://a.b ?"
+    assert dmod.pcm16_rms_int(b"\x00\x00" * 100) == 0
+    assert dmod.pcm16_rms_int(_pcm16_bytes([10000, -10000] * 100)) > 9000
+
+    src = dict_path.read_text(encoding="utf-8")
+    assert '"--raw"' in src
+
+    calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(dmod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(dmod, "focus_window", lambda _w: None)
+    monkeypatch.setattr(dmod, "active_window_info", lambda: {"address": "0x1", "class": "antigravity", "xwayland": True})
+    monkeypatch.setattr(
+        dmod,
+        "_paste_via_clipboard",
+        lambda text, is_terminal, env: calls.append((text, is_terminal)) or True,
+    )
+
+    dmod.insert("Salut Katana", {"address": "0x1", "class": "antigravity", "xwayland": True}, "type")
+    assert calls == [("Salut Katana", False)]
+
+    calls.clear()
+    dmod.insert("echo ok", {"address": "0x2", "class": "kitty", "xwayland": False}, "type")
+    assert calls == [("echo ok", True)]
+
+
+def test_agentos_qml_voice_scene_no_overlap():
+    """Vérifie que les 4 vues AgentOS se masquent quand la scène vocale est ouverte."""
+    qml = (ROOT / "shell/modules/spotlight/AgentOS.qml").read_text(encoding="utf-8")
+    assert "readonly property bool voiceSceneOpen: Agents.voiceActive && !root.voiceDocked" in qml
+    for idx in range(4):
+        assert f"visible: !root.voiceSceneOpen && root.viewTab === {idx}" in qml
+    assert "if (Agents.voiceActive) {" in qml
+    assert "Agents.sendVoiceText(msg);" in qml
+
+
+
