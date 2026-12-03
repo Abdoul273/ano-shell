@@ -105,7 +105,7 @@ Item {
     }
 
     // ── Apps épinglées (~/.local/state/ano-shell/dock.json) ──
-    property list<string> pinned: ["ano-finder", "kitty", "google-chrome", "aura", "antigravity", "org.telegram.desktop", "com.anthropic.Claude"]
+    property list<string> pinned: ["org.gnome.Nautilus", "kitty", "google-chrome", "aura", "antigravity", "org.telegram.desktop", "com.anthropic.Claude"]
 
     FileView {
         id: pinFile

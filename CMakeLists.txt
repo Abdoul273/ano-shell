@@ -41,7 +41,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 set(DISTRIBUTOR "Ano Shell" CACHE STRING "Distributor")
 set(ENABLE_MODULES "extras;plugin;shell;shapes" CACHE STRING "Modules to build/install")
-option(ENABLE_FINDER "Build and install native Ano Finder" ON)
+option(ENABLE_FINDER "Build and install optional Ano Finder" OFF)
 set(INSTALL_LIBDIR "${CMAKE_INSTALL_LIBDIR}/ano-shell" CACHE STRING "Library install dir")
 set(INSTALL_QMLDIR "${CMAKE_INSTALL_LIBDIR}/qt6/qml" CACHE STRING "QML install dir")
 set(INSTALL_QSCONFDIR "${CMAKE_INSTALL_SYSCONFDIR}/xdg/quickshell/ano-shell" CACHE STRING "Quickshell config install dir")

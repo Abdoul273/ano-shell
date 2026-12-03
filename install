@@ -353,15 +353,15 @@ build_cpp_plugins() {
     if (( NO_BUILD )); then
         return
     fi
-    if [[ -d /usr/lib/qt6/qml/AnoShell ]] && [[ -f /usr/lib/qt6/qml/AnoShell/Shapes/qmldir ]] && [[ -x /usr/bin/ano-finder ]] && (( ! REBUILD )); then
+    if [[ -d /usr/lib/qt6/qml/AnoShell ]] && [[ -f /usr/lib/qt6/qml/AnoShell/Shapes/qmldir ]] && (( ! REBUILD )); then
         ok "$(t \
-            "Plugins C++ AnoShell.*, AnoShell.Shapes et Ano Finder déjà installés (utilisez --rebuild pour recompiler)" \
-            "Native C++ plugins AnoShell.*, AnoShell.Shapes and Ano Finder already installed (use --rebuild to recompile)")"
+            "Plugins C++ AnoShell.* et AnoShell.Shapes déjà installés (utilisez --rebuild pour recompiler)" \
+            "Native C++ plugins AnoShell.* and AnoShell.Shapes already installed (use --rebuild to recompile)")"
         return
     fi
     step "$(t \
-        "Compilation et installation des plugins C++ natifs et d'Ano Finder (AnoShell.* + AnoShell.Shapes + Ano Finder + shaders)" \
-        "Building and installing native C++ plugins and Ano Finder (AnoShell.* + AnoShell.Shapes + Ano Finder + shaders)")"
+        "Compilation et installation des plugins C++ natifs (AnoShell.* + AnoShell.Shapes + shaders)" \
+        "Building and installing native C++ plugins (AnoShell.* + AnoShell.Shapes + shaders)")"
     run cmake -B "$ROOT/build" -S "$ROOT" -G Ninja \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DCMAKE_INSTALL_PREFIX=/usr \
@@ -856,14 +856,6 @@ if [[ -d /usr/share/icons/Papirus-Dark ]]; then
     run_gsettings set org.gnome.desktop.interface icon-theme 'Papirus-Dark'
 fi
 run_gsettings set org.gnome.nautilus.preferences show-image-thumbnails 'always'
-
-# Default file manager: Ano Finder (native C++ Liquid Glass macOS-style Finder)
-if command -v ano-finder >/dev/null 2>&1 && command -v xdg-mime >/dev/null 2>&1; then
-    run xdg-mime default ano-finder.desktop inode/directory || true
-    ok "$(t \
-        "Ano Finder défini comme gestionnaire de fichiers par défaut (inode/directory)" \
-        "Ano Finder set as default file manager (inode/directory)")"
-fi
 
 # SDDM Liquid Glass login screen (if SDDM is installed)
 if command -v sddm >/dev/null 2>&1 && [[ -x "$ROOT/config/sddm/install-login-screen" ]]; then

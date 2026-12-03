@@ -43,7 +43,7 @@ SHORTCUTS = [
         ("Super + T", "Terminal (kitty)"),
         ("Super + `", "Terminal kitty déroulant depuis le haut (afficher / cacher)"),
         ("Super + W", "Navigateur web"),
-        ("Super + E", "Finder (Ano Finder)"),
+        ("Super + E", "Fichiers (Nautilus)"),
         ("Super + C", "Éditeur de code"),
         ("Ctrl + Alt + V", "Réglages audio (pwvucontrol)"),
         ("Super + P", "Projection : écran du PC, dupliquer, étendre, deuxième écran"),
