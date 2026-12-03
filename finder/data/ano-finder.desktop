@@ -1,0 +1,22 @@
+[Desktop Entry]
+Type=Application
+Name=Finder
+Name[fr]=Finder
+GenericName=File Manager
+GenericName[fr]=Gestionnaire de fichiers
+Comment=Native macOS-style Liquid Glass file manager for Ano Shell
+Comment[fr]=Gestionnaire de fichiers natif Liquid Glass façon macOS pour Ano Shell
+Exec=ano-finder %U
+Icon=ano-finder
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupNotify=true
+StartupWMClass=ano-finder
+Keywords=files;folder;manager;fichiers;dossiers;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[fr]=Nouvelle fenêtre
+Exec=ano-finder

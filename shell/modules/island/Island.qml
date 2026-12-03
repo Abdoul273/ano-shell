@@ -2639,6 +2639,7 @@ Item {
             "node-MainThread": "Node.js",
             node: "Node.js",
             language_server: "LSP",
+            "ano-finder": "Finder",
             nautilus: "Fichiers",
             pulsar: "Pulsar",
             onde: "Onde",

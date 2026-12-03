@@ -15,7 +15,7 @@ import sys
 import time
 
 HOME = os.path.expanduser("~")
-COPIERS = {"nautilus", "gio", "cp", "mv", "rsync", "dd", "nemo", "thunar", "pcmanfm", "dolphin", "install", "gvfsd-sftp"}
+COPIERS = {"ano-finder", "nautilus", "gio", "cp", "mv", "rsync", "dd", "nemo", "thunar", "pcmanfm", "dolphin", "install", "gvfsd-sftp"}
 PARTIAL = (".crdownload", ".part", ".download", ".opdownload")
 MIN_AGE = 1.2  # un transfert plus court ne s'affiche pas
 MIN_COPY = 4 * 1024 * 1024  # fichiers copiés : au moins 4 Mo
