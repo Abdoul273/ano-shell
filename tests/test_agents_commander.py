@@ -537,7 +537,7 @@ def test_pc_act_stops_before_blind_second_click_and_hover_captures(monkeypatch):
     buf = io.BytesIO()
     img.save(buf, format="JPEG")
     b64, size = mod._render_screenshot_b64(buf.getvalue(), grid=True, cursor_norm=(55, 602))
-    assert b64 and size and size[0] == 1152
+    assert b64 and size and size[0] == 1440
 
     # Garde-fou anti-actions aveugles : 2 clics distincts + type -> s'arrête après le 1er clic et capture !
     real_mouse = mod.tool_pc_mouse
@@ -565,12 +565,12 @@ def test_pc_act_stops_before_blind_second_click_and_hover_captures(monkeypatch):
     hover_ops = []
     monkeypatch.setattr(mod, "tool_pc_mouse", real_mouse)
     monkeypatch.setattr(mod, "_active_monitor", lambda: {"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "logical_w": 1920, "logical_h": 1080})
-    monkeypatch.setattr(mod, "_pc_move_cursor", lambda px, py: (hover_ops.append(("move", px, py)) or (True, "ok")))
+    monkeypatch.setattr(mod, "_pc_move_cursor", lambda px, py, **_kw: (hover_ops.append(("move", px, py)) or (True, "ok")))
     monkeypatch.setattr(mod, "_ydotool_run", lambda args, **kw: (hover_ops.append(("yd", tuple(args))) or (True, "ok")))
     ok_h, out_h = mod.tool_pc_mouse(action="hover", x=55, y=602, ctx_state={})
     assert ok_h is True and "Survol (hover)" in out_h and "capture OK" in out_h
     assert hover_ops[0][0] == "move"
-    assert ("yd", ("mousemove", "--", "1", "0")) in hover_ops
+    assert ("yd", ("mousemove", "-x", "5", "-y", "0")) in hover_ops
 
 
 def test_project_search_rg_and_python_fallback(tmp_path, monkeypatch):
@@ -950,4 +950,103 @@ def test_commander_stream_end_to_end_new_events(tmp_path, monkeypatch, capsys):
     assert ev_names[-1] == "done"
     hist = mod.load_chat_history()
     assert len(hist) == 2 and hist[0]["source"] == "text"
+
+
+def test_computer_use_click_uinput_sync_last_click_marker_and_vision_chain(monkeypatch):
+    import http.client
+    import io
+    import json
+
+    from PIL import Image
+
+    mod = _load_agents()
+
+    # 1. _pc_move_cursor(sync_uinput=True) envoie un vrai déplacement >= 5 px puis recale au pixel exact
+    dispatches = []
+    yd_calls = []
+    cur_pos = {"x": 0, "y": 0}
+
+    def _fake_hypr_dispatch(lua_cmd="", legacy_cmd=""):
+        dispatches.append(lua_cmd or legacy_cmd)
+        import re
+        m = re.search(r"x\s*=\s*(\d+),\s*y\s*=\s*(\d+)", lua_cmd or "")
+        if m:
+            cur_pos["x"], cur_pos["y"] = int(m.group(1)), int(m.group(2))
+        return True, "ok"
+
+    def _fake_yd(args, stdin_text=None, timeout=4.0):
+        yd_calls.append(list(args))
+        return True, "ok"
+
+    monkeypatch.setattr(mod, "_hypr_dispatch", _fake_hypr_dispatch)
+    monkeypatch.setattr(mod, "_hypr_json", lambda cmd: dict(cur_pos) if cmd == "cursorpos" else {})
+    monkeypatch.setattr(mod, "_ydotool_run", _fake_yd)
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/ydotool" if name == "ydotool" else None)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    ok, msg = mod._pc_move_cursor(960, 920, sync_uinput=True)
+    assert ok is True
+    assert cur_pos == {"x": 960, "y": 920}
+    assert any(c[:3] == ["mousemove", "-x", "5"] for c in yd_calls), f"Synchro uinput >=5px attendue : {yd_calls}"
+    assert "(960,920)" in msg
+
+    # 2. tool_pc_mouse(click) enregistre last_click_norm et _render_screenshot_b64 dessine le marqueur rouge
+    monkeypatch.setattr(mod, "_ensure_desktop_visible", lambda _ctx: None)
+    monkeypatch.setattr(
+        mod,
+        "_active_monitor",
+        lambda: {"name": "eDP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "logical_w": 1920, "logical_h": 1080},
+    )
+    ctx_click = {}
+    ok_c, msg_c = mod.tool_pc_mouse(action="click", x=500, y=920, capture_after=False, ctx_state=ctx_click)
+    assert ok_c is True
+    assert "last_click_norm" in ctx_click
+    assert abs(ctx_click["last_click_norm"][0] - 500) <= 2
+    assert abs(ctx_click["last_click_norm"][1] - 920) <= 2
+    assert "réel=" in msg_c
+
+    img_buf = io.BytesIO()
+    Image.new("RGB", (1920, 1080), (20, 24, 32)).save(img_buf, format="JPEG")
+    b64, size = mod._render_screenshot_b64(img_buf.getvalue(), grid=True, cursor_norm=(500, 920), last_click_norm=(500, 920))
+    assert b64 and size == (1440, 810)
+
+    # 3. call_gemini_tools avec image utilise _GEMINI_VISION_PROFILES (repli 2.5-flash, pas flash-lite)
+    paths = []
+
+    class _FakeResp:
+        def __init__(self, status, payload):
+            self.status = status
+            self.reason = "OK" if status == 200 else "ERR"
+            self._payload = payload
+
+        def read(self):
+            return self._payload
+
+        def getheader(self, _name):
+            return None
+
+    class _VisionConn:
+        def __init__(self, *_a, **_kw):
+            self.timeout = 26
+            self._last = ""
+
+        def request(self, _m, path, body=None, headers=None):
+            self._last = path
+            paths.append(path)
+
+        def getresponse(self):
+            if "gemini-3-flash-preview" in self._last:
+                return _FakeResp(503, b"busy")
+            return _FakeResp(200, json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": "vision ok"}]}}]}).encode())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _VisionConn)
+    vctx = {"preferred_model": None, "_http_conn": None}
+    contents_with_img = [{"role": "user", "parts": [{"inlineData": {"mimeType": "image/jpeg", "data": "AA=="}}]}]
+    content, err = mod.call_gemini_tools("fake", "sys", contents_with_img, [], ctx_state=vctx)
+    assert err is None and content["parts"][0]["text"] == "vision ok"
+    assert vctx["preferred_model"] == "gemini-2.5-flash"
+
 

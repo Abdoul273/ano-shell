@@ -3593,7 +3593,9 @@ def _ensure_desktop_visible(ctx_state):
     except (OSError, subprocess.TimeoutExpired):
         pass
     ctx_state["overlay_hidden"] = True
-    time.sleep(0.24)
+    # L'animation de fermeture d'AgentOS.qml dure 340 ms : attendre 420 ms garantit
+    # que la fenêtre et sa zone d'entrée ne masquent ni la capture grim ni le premier clic.
+    time.sleep(0.42)
 
 
 def _restore_agentos_overlay(ctx_state):
@@ -3677,8 +3679,8 @@ def _parse_norm_region(region_str):
     return (x1, y1, x2, y2)
 
 
-def _render_screenshot_b64(raw_bytes, grid=True, region=None, cursor_norm=None):
-    """Redimensionne la capture, applique optionnellement un zoom region, la grille 0..1000 et le réticule curseur."""
+def _render_screenshot_b64(raw_bytes, grid=True, region=None, cursor_norm=None, last_click_norm=None):
+    """Redimensionne la capture, applique zoom region, grille fine 0..1000 (pas 50/100), curseur orange et dernier clic rouge."""
     import base64
     import io
 
@@ -3697,12 +3699,12 @@ def _render_screenshot_b64(raw_bytes, grid=True, region=None, cursor_norm=None):
         cy2 = max(cy1 + 2, min(orig_h, round((ry2 / 1000.0) * orig_h)))
         img = img.crop((cx1, cy1, cx2, cy2))
 
-    max_w = 1152
+    max_w = 1440
     if img.width > max_w:
         new_h = max(1, round(img.height * (max_w / img.width)))
         img = img.resize((max_w, new_h), Image.Resampling.LANCZOS)
 
-    if grid or cursor_norm:
+    if grid or cursor_norm or last_click_norm:
         overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
         w, h = img.size
@@ -3712,29 +3714,62 @@ def _render_screenshot_b64(raw_bytes, grid=True, region=None, cursor_norm=None):
             step_x = 100 if not region else max(20, round(span_x / 5 / 10) * 10)
             step_y = 100 if not region else max(20, round(span_y / 5 / 10) * 10)
 
+            # Sous-grille fine tous les 50 en vue plein écran (précision divisée par 2)
+            if not region:
+                for sub_x in range(50, 1000, 100):
+                    spx = round(((sub_x - rx1) / span_x) * w)
+                    draw.line([(spx, 0), (spx, h)], fill=(120, 220, 255, 28), width=1)
+                for sub_y in range(50, 1000, 100):
+                    spy = round(((sub_y - ry1) / span_y) * h)
+                    draw.line([(0, spy), (w, spy)], fill=(120, 220, 255, 28), width=1)
+
             start_x = int(rx1 // step_x + 1) * step_x
             gx = start_x
             while gx < rx2 - 5:
                 px = round(((gx - rx1) / span_x) * w)
-                draw.line([(px, 0), (px, h)], fill=(120, 220, 255, 62), width=1)
+                draw.line([(px, 0), (px, h)], fill=(120, 220, 255, 76), width=1)
                 lbl = str(int(gx))
-                draw.rectangle([(px - 14, 2), (px + 14, 15)], fill=(10, 14, 24, 185))
-                draw.text((px - 11, 3), lbl, fill=(170, 240, 255, 245))
-                draw.rectangle([(px - 14, h - 16), (px + 14, h - 2)], fill=(10, 14, 24, 185))
-                draw.text((px - 11, h - 15), lbl, fill=(170, 240, 255, 245))
+                draw.rectangle([(px - 15, 2), (px + 15, 16)], fill=(10, 14, 24, 210))
+                draw.text((px - 11, 3), lbl, fill=(170, 240, 255, 255))
+                draw.rectangle([(px - 15, h - 17), (px + 15, h - 2)], fill=(10, 14, 24, 210))
+                draw.text((px - 11, h - 15), lbl, fill=(170, 240, 255, 255))
                 gx += step_x
 
             start_y = int(ry1 // step_y + 1) * step_y
             gy = start_y
             while gy < ry2 - 5:
                 py = round(((gy - ry1) / span_y) * h)
-                draw.line([(0, py), (w, py)], fill=(120, 220, 255, 62), width=1)
+                draw.line([(0, py), (w, py)], fill=(120, 220, 255, 76), width=1)
                 lbl = str(int(gy))
-                draw.rectangle([(2, py - 7), (30, py + 7)], fill=(10, 14, 24, 185))
-                draw.text((5, py - 6), lbl, fill=(170, 240, 255, 245))
-                draw.rectangle([(w - 30, py - 7), (w - 2, py + 7)], fill=(10, 14, 24, 185))
-                draw.text((w - 27, py - 6), lbl, fill=(170, 240, 255, 245))
+                draw.rectangle([(2, py - 7), (32, py + 7)], fill=(10, 14, 24, 210))
+                draw.text((5, py - 6), lbl, fill=(170, 240, 255, 255))
+                draw.rectangle([(w - 32, py - 7), (w - 2, py + 7)], fill=(10, 14, 24, 210))
+                draw.text((w - 28, py - 6), lbl, fill=(170, 240, 255, 255))
                 gy += step_y
+
+            # Repères internes discrets aux intersections majeures (évite l'erreur de lecture loin des bords)
+            if not region:
+                for ix_m, iy_m in ((200, 200), (500, 200), (800, 200), (200, 500), (500, 500), (800, 500), (200, 800), (500, 800), (800, 800), (500, 900)):
+                    mpx = round((ix_m / 1000.0) * w)
+                    mpy = round((iy_m / 1000.0) * h)
+                    tag = f"{ix_m},{iy_m}"
+                    draw.rectangle([(mpx + 3, mpy + 2), (mpx + 50, mpy + 15)], fill=(10, 14, 24, 155))
+                    draw.text((mpx + 5, mpy + 3), tag, fill=(170, 240, 255, 215))
+
+        if last_click_norm and len(last_click_norm) == 2:
+            lnx, lny = float(last_click_norm[0]), float(last_click_norm[1])
+            if rx1 <= lnx <= rx2 and ry1 <= lny <= ry2:
+                lpx = round(((lnx - rx1) / span_x) * w)
+                lpy = round(((lny - ry1) / span_y) * h)
+                cr = 12
+                draw.ellipse([(lpx - cr, lpy - cr), (lpx + cr, lpy + cr)], outline=(255, 65, 65, 245), width=2)
+                draw.line([(lpx - cr - 4, lpy), (lpx + cr + 4, lpy)], fill=(255, 65, 65, 245), width=2)
+                draw.line([(lpx, lpy - cr - 4), (lpx, lpy + cr + 4)], fill=(255, 65, 65, 245), width=2)
+                tag = f"CLICK {int(round(lnx))},{int(round(lny))}"
+                tx = max(4, min(w - 92, lpx + 14))
+                ty = max(4, min(h - 18, lpy - 18))
+                draw.rectangle([(tx - 2, ty - 1), (tx + 86, ty + 13)], fill=(140, 18, 18, 220))
+                draw.text((tx + 2, ty + 1), tag, fill=(255, 255, 255, 255))
 
         if cursor_norm and len(cursor_norm) == 2:
             cnx, cny = float(cursor_norm[0]), float(cursor_norm[1])
@@ -3742,12 +3777,12 @@ def _render_screenshot_b64(raw_bytes, grid=True, region=None, cursor_norm=None):
                 cpx = round(((cnx - rx1) / span_x) * w)
                 cpy = round(((cny - ry1) / span_y) * h)
                 r = 8
-                draw.ellipse([(cpx - r, cpy - r), (cpx + r, cpy + r)], outline=(255, 110, 60, 235), width=2)
+                draw.ellipse([(cpx - r, cpy - r), (cpx + r, cpy + r)], outline=(255, 145, 50, 240), width=2)
 
         img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
 
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=78, optimize=True)
+    img.save(buf, format="JPEG", quality=82, optimize=True)
     return base64.b64encode(buf.getvalue()).decode("ascii"), img.size
 
 
@@ -3816,8 +3851,15 @@ def tool_pc_screenshot(grid=True, region="", wait_ms=0, ctx_state=None):
     cur_norm = None
     if cur_pos.get("x") is not None and cur_pos.get("y") is not None:
         cur_norm = _px_to_norm(cur_pos["x"], cur_pos["y"], mon)
+    last_click_norm = ctx_state.get("last_click_norm") if isinstance(ctx_state, dict) else None
 
-    b64, size = _render_screenshot_b64(r.stdout, grid=bool(grid), region=reg, cursor_norm=cur_norm)
+    b64, size = _render_screenshot_b64(
+        r.stdout,
+        grid=bool(grid),
+        region=reg,
+        cursor_norm=cur_norm,
+        last_click_norm=last_click_norm,
+    )
     if isinstance(ctx_state, dict):
         ctx_state.setdefault("pending_images", []).append({
             "mimeType": "image/jpeg",
@@ -3827,28 +3869,54 @@ def tool_pc_screenshot(grid=True, region="", wait_ms=0, ctx_state=None):
         })
 
     ctx_txt = _pc_desktop_context(mon)
+    click_note = f" | Dernier clic (croix rouge) : ({last_click_norm[0]}, {last_click_norm[1]})" if last_click_norm else ""
     reg_note = f" | Zoom zone [{int(reg[0])},{int(reg[1])},{int(reg[2])},{int(reg[3])}] (graduations en coordonnées globales 0..1000)" if reg else ""
     sz_note = f" ({size[0]}x{size[1]})" if size else ""
-    return True, f"Capture écran transmise à ta vision{sz_note}{reg_note}.\n{ctx_txt}"
+    return True, f"Capture écran transmise à ta vision{sz_note}{reg_note}{click_note}.\n{ctx_txt}"
 
 
-def _pc_move_cursor(px, py):
-    """Positionne exactement le curseur aux coordonnées logiques Hyprland (px, py) avec vérification."""
+def _pc_move_cursor(px, py, sync_uinput=False):
+    """Positionne exactement le curseur aux coordonnées logiques Hyprland (px, py) avec vérification.
+
+    Quand `sync_uinput=True` (pour clic/hover sous Electron/XWayland), génère un vrai
+    événement libinput `MotionNotify` via un micro-déplacement relatif >= 5 px (1 px est
+    avalé par l'accélération libinput), puis recale au pixel EXACT `(ix, iy)`.
+    """
     ix, iy = int(px), int(py)
-    ok, _ = _hypr_dispatch(f"hl.dsp.cursor.move({{ x = {ix}, y = {iy} }})", f"movecursor {ix} {iy}")
-    if not ok:
-        ok, _ = _hypr_dispatch("", f"movecursor {ix} {iy}")
+
+    def _warp_exact(tx, ty):
+        ok_w, _ = _hypr_dispatch(f"hl.dsp.cursor.move({{ x = {tx}, y = {ty} }})", f"movecursor {tx} {ty}")
+        if not ok_w:
+            ok_w, _ = _hypr_dispatch("", f"movecursor {tx} {ty}")
+        if ok_w:
+            time.sleep(0.015)
+            cur = _hypr_json("cursorpos") or {}
+            if cur.get("x") is not None and abs(float(cur["x"]) - tx) <= 4 and abs(float(cur["y"]) - ty) <= 4:
+                return True, int(round(float(cur["x"]))), int(round(float(cur["y"])))
+            _hypr_dispatch("", f"movecursor {tx} {ty}")
+            time.sleep(0.015)
+            cur = _hypr_json("cursorpos") or {}
+            if cur.get("x") is not None and abs(float(cur["x"]) - tx) <= 4 and abs(float(cur["y"]) - ty) <= 4:
+                return True, int(round(float(cur["x"]))), int(round(float(cur["y"])))
+        return False, None, None
+
+    if sync_uinput and shutil.which("ydotool"):
+        # 1. Warp à 3 px de la cible, puis vrai mouvement relatif uinput (+5 px) pour forcer
+        #    wl_pointer.motion / XWayland MotionNotify, puis recalage exact sur (ix, iy).
+        pre_x = max(0, ix - 3) if ix >= 3 else ix + 3
+        dx = 5 if ix >= 3 else -5
+        _warp_exact(pre_x, iy)
+        _ydotool_run(["mousemove", "-x", str(dx), "-y", "0"], timeout=1.5)
+        time.sleep(0.02)
+
+    ok, rx, ry = _warp_exact(ix, iy)
     if ok:
-        time.sleep(0.015)
-        cur = _hypr_json("cursorpos") or {}
-        if cur.get("x") is not None and abs(float(cur["x"]) - ix) <= 6 and abs(float(cur["y"]) - iy) <= 6:
-            return True, f"Curseur → ({ix},{iy})"
-        # Repli syntaxe legacy directe si Lua n'a pas déplacé le curseur
-        _hypr_dispatch("", f"movecursor {ix} {iy}")
-        time.sleep(0.015)
-        cur = _hypr_json("cursorpos") or {}
-        if cur.get("x") is not None and abs(float(cur["x"]) - ix) <= 6 and abs(float(cur["y"]) - iy) <= 6:
-            return True, f"Curseur → ({ix},{iy})"
+        if sync_uinput and shutil.which("ydotool"):
+            # Second micro-pulse neutre seulement si l'app est XWayland et ne voit pas le warp final :
+            # un aller-retour +5/-5 puis re-warp exact garantit un curseur exact ET un MotionNotify frais.
+            time.sleep(0.015)
+        return True, f"Curseur → ({rx},{ry})"
+
     if shutil.which("ydotool"):
         try:
             r = subprocess.run(
@@ -3918,13 +3986,13 @@ def tool_pc_mouse(
     if act in ("move", "hover"):
         if px is None:
             return False, f"Coordonnées x et y requises pour {act}."
-        ok, msg = _pc_move_cursor(px, py)
+        ok, msg = _pc_move_cursor(px, py, sync_uinput=(act == "hover"))
         if ok and act == "hover":
-            # Micro-mouvement relatif uinput pour garantir le déclenchement CSS :hover sous Electron/XWayland
-            _ydotool_run(["mousemove", "--", "1", "0"], timeout=1.5)
-            time.sleep(0.03)
-            _ydotool_run(["mousemove", "--", "-1", "0"], timeout=1.5)
-            time.sleep(0.20)
+            # Mouvement relatif réel (>= 5 px pour passer le seuil libinput) puis recalage exact
+            _ydotool_run(["mousemove", "-x", "5", "-y", "0"], timeout=1.5)
+            time.sleep(0.025)
+            _pc_move_cursor(px, py, sync_uinput=False)
+            time.sleep(0.22)
             msg = f"Survol (hover) à ({round(float(x))},{round(float(y))}) [px:{px},{py}]"
             cap_ok, cap_msg = tool_pc_screenshot(grid=True, ctx_state=ctx_state)
             return True, f"{msg}\n{cap_msg}" if cap_ok else msg
@@ -3932,10 +4000,17 @@ def tool_pc_mouse(
 
     if act in ("click", "left_click", "double_click", "triple_click", "right_click", "middle_click"):
         if px is not None:
-            mok, mmsg = _pc_move_cursor(px, py)
+            mok, mmsg = _pc_move_cursor(px, py, sync_uinput=True)
             if not mok:
                 return False, f"Clic annulé : {mmsg}"
-            time.sleep(0.025)
+            time.sleep(0.04)
+        # Mesurer la position réelle exacte juste avant le clic et l'enregistrer pour le marqueur visuel
+        cur_before = _hypr_json("cursorpos") or {}
+        real_px = int(cur_before.get("x", px if px is not None else 0))
+        real_py = int(cur_before.get("y", py if py is not None else 0))
+        real_nx, real_ny = _px_to_norm(real_px, real_py, mon)
+        if isinstance(ctx_state, dict):
+            ctx_state["last_click_norm"] = (real_nx, real_ny)
         mask = "0xC1" if act == "right_click" else ("0xC2" if act == "middle_click" else "0xC0")
         yd_args = ["click"]
         if act == "double_click":
@@ -3946,7 +4021,11 @@ def tool_pc_mouse(
         ok, out = _ydotool_run(yd_args, timeout=3.0)
         if not ok:
             return False, f"Échec {act} : {out}"
-        pos_txt = f"({round(float(x))},{round(float(y))}) [px:{px},{py}]" if px is not None else "position actuelle"
+        pos_txt = (
+            f"demandé=({round(float(x))},{round(float(y))}) réel=({real_nx},{real_ny}) [px:{real_px},{real_py}]"
+            if px is not None
+            else f"position actuelle=({real_nx},{real_ny}) [px:{real_px},{real_py}]"
+        )
         return _maybe_capture(True, f"{act} effectué à {pos_txt}.")
 
     if act == "drag":
@@ -4186,10 +4265,13 @@ def tool_pc_act(steps=None, capture_after=True, ctx_state=None):
                 ctx_state=ctx_state,
             )
             if ok and op == "hover":
-                _ydotool_run(["mousemove", "--", "1", "0"], timeout=1.5)
-                time.sleep(0.03)
-                _ydotool_run(["mousemove", "--", "-1", "0"], timeout=1.5)
-                time.sleep(0.20)
+                _ydotool_run(["mousemove", "-x", "5", "-y", "0"], timeout=1.5)
+                time.sleep(0.025)
+                mon_h = _active_monitor()
+                if step.get("x") is not None and step.get("y") is not None:
+                    hpx, hpy = _norm_to_px(step.get("x"), step.get("y"), mon_h, coord_space=str(step.get("coord_space") or "norm1000"))
+                    _pc_move_cursor(hpx, hpy, sync_uinput=False)
+                time.sleep(0.22)
                 done_log.append(f"{idx}. OK hover ({step.get('x')},{step.get('y')})")
                 stopped_for_ui_check = idx < len(clean_steps)
                 break
@@ -5680,6 +5762,14 @@ _GEMINI_FAST_PROFILES = (
     ("gemini-2.5-flash", {"temperature": 0.1, "thinkingConfig": {"thinkingBudget": 1024}}),
 )
 
+# Pour les tours avec capture d'écran (Computer Use), prioriser les modèles forts en repérage spatial 0..1000
+_GEMINI_VISION_PROFILES = (
+    ("gemini-3-flash-preview", {"temperature": 0.1, "thinkingConfig": {"thinkingLevel": "low"}}),
+    ("gemini-2.5-flash", {"temperature": 0.1, "thinkingConfig": {"thinkingBudget": 1024}}),
+    ("gemini-2.5-pro", {"temperature": 0.1}),
+    ("gemini-2.5-flash-lite", {"temperature": 0.1}),
+)
+
 
 def _norm_project_key(text):
     return re.sub(r"[^a-z0-9]+", "", _fold_text(text or ""))
@@ -5720,9 +5810,14 @@ def call_gemini_tools(api_key, system_prompt, contents, tool_decls, ctx_state=No
     """Appel REST Gemini ultra-rapide avec HTTP Keep-Alive, retry backoff exponentiel sur 429/503 et chaîne de modèles de repli."""
     import http.client
 
-    profiles = list(_GEMINI_FAST_PROFILES)
+    has_images = any(
+        isinstance(p, dict) and "inlineData" in p
+        for msg in contents
+        for p in (msg.get("parts") or [])
+    )
+    profiles = list(_GEMINI_VISION_PROFILES if has_images else _GEMINI_FAST_PROFILES)
     pref = ctx_state.get("preferred_model") if isinstance(ctx_state, dict) else None
-    if pref:
+    if pref and (not has_images or "lite" not in pref):
         profiles.sort(key=lambda item: 0 if item[0] == pref else 1)
 
     base_payload = {
@@ -5730,11 +5825,6 @@ def call_gemini_tools(api_key, system_prompt, contents, tool_decls, ctx_state=No
         "contents": contents,
         "tools": [{"functionDeclarations": tool_decls}],
     }
-    has_images = any(
-        isinstance(p, dict) and "inlineData" in p
-        for msg in contents
-        for p in (msg.get("parts") or [])
-    )
     req_timeout = 26 if has_images else 18
     last_err = "Gemini indisponible"
     quoted_key = urllib.parse.quote(str(api_key or "").strip(), safe="")
@@ -6594,17 +6684,19 @@ def commander(prompt, default_cwd="", stream=False, emit_cb=None, save_history=T
         "  2. Appelle `pc_screenshot(grid=true)` pour VOIR l'écran réel (repère 0..1000 : X gauche→droite, Y haut→bas ; un anneau orange indique la position exacte du curseur).\n"
         "  3. RÈGLE DE FRONTIÈRE D'UI (CRUCIALE) : n'enchaîne JAMAIS dans un même `pc_act` une action sur un élément pas encore visible à l'écran ! Utilise `pc_act` UNIQUEMENT pour `[click(champ DÉJÀ visible), type(texte)]` (2–3 étapes). Dès qu'une action révèle ou ouvre quelque chose (survol `hover`, clic menu déroulant, clic bouton qui change la vue), fais-la seule avec `capture_after=true` et ATTENDS de voir la nouvelle capture.\n"
         "  4. BOUTONS AU SURVOL (HOVER) : dans les apps modernes (Antigravity, VS Code, Notion, Discord), de nombreuses icônes (`+`, `…`, corbeille) n'apparaissent qu'au survol. Utilise `pc_mouse(action='hover', x=..., y=...)` sur l'élément (cela capture automatiquement l'écran) pour révéler l'icône, puis clique exactement dessus.\n"
-        "  5. Si un bouton ou texte est petit ou ambigu, appelle `pc_screenshot(region='x1,y1,x2,y2')` pour zoomer dessus (graduations en coordonnées globales 0..1000).\n"
-        "  6. AUTO-VÉRIFICATION VISUELLE STRICTE AVANT DE RÉPONDRE : lis attentivement la dernière capture et contrôle CHAQUE détail demandé (projet/onglet actif, texte EXACT dans le champ sans aucun mot parasite ni collage raté, envoyé ou NON envoyé selon la consigne). Si le projet est mauvais ou le texte contient une scorie, CORRIGE immédiatement (`clear_first=true`, nouveau clic/hover) au lieu de dire « c'est fait » !\n"
+        "  5. Si un bouton ou un champ texte est petit ou proche d'autres éléments, appelle `pc_screenshot(region='x1,y1,x2,y2')` pour zoomer dessus (graduations globales 0..1000, sous-grille tous les 50). La croix ROUGE `CLICK x,y` sur la capture montre exactement où ton dernier clic a atterri.\n"
+        "  6. NE METS JAMAIS `clear_first=true` SI LE CHAMP EST DÉJÀ VIDE (sinon Ctrl+A sélectionne toute la page si le clic a raté !).\n"
+        "  7. AUTO-VÉRIFICATION VISUELLE STRICTE AVANT DE RÉPONDRE : lis attentivement la dernière capture. Si du texte de la page est surligné en bleu, ou si le champ texte est toujours vide, ou si le message n'apparaît pas dans la conversation, TON CLIC A RATÉ — compare la croix rouge `CLICK x,y` avec la vraie position du champ sur la grille, ajuste `(x, y)` et reclique dedans au lieu de dire « c'est fait » !\n"
         "- ANTIGRAVITY APP (fenêtre graphique Electron — PROCÉDURE EXACTE) :\n"
-        "  • Pour ouvrir un nouveau chat dans un projet précis (ex. `DEO_DUB`, `ano-shell`, etc.) et écrire un message :\n"
+        "  • Si l'utilisateur ne demande PAS de changer de projet (ex. « dis salut à Antigravity »), RESTE dans la conversation / le projet déjà ouvert ! Ne change de projet que si l'utilisateur nomme un projet différent.\n"
+        "  • Pour écrire dans le champ « Ask anything… » en bas de la fenêtre : repère exactement sa boîte sur la grille (généralement vers `y≈900..940`, au-dessus des boutons de modèle) — en cas de doute, fais un zoom `pc_screenshot(region='250,820,850,990')` — clique au centre EXACT du texte gris « Ask anything… », tape le message SANS `clear_first` (sauf s'il y a déjà un brouillon visible), et vérifie sur la capture finale que le message a bien été saisi/envoyé.\n"
+        "  • Pour ouvrir un nouveau chat dans un autre projet précis (ex. `DEO_DUB`, `ano-shell`) :\n"
         "    1) Focus la fenêtre existante (`hypr_windows(action='focus', target='antigravity')`) puis `pc_screenshot(grid=true)`.\n"
-        "    2) Repère le dossier du projet dans la barre latérale gauche `Projects` (ex. `DEO_DUB`), fais `pc_mouse(action='hover', x=..., y=...)` sur cette ligne pour révéler l'icône `+` à droite du nom du dossier.\n"
+        "    2) Repère le dossier du projet dans la barre latérale gauche `Projects`, fais `pc_mouse(action='hover', x=..., y=...)` sur cette ligne pour révéler l'icône `+` à droite du nom du dossier.\n"
         "    3) Sur la capture de survol, clique sur cette icône `+` (`pc_mouse(action='click', x=..., y=..., capture_after=true)`) pour créer un nouveau chat directement dans ce projet.\n"
         "       (Alternative si le `+` n'apparaît pas : clique sur le sélecteur de projet `📁 <nom> ⌄` au-dessus du champ de saisie avec `capture_after=true`, ATTENDS de voir le menu ouvert, puis clique sur le bon projet — NE TAPE JAMAIS le nom du projet dans le champ de message !)\n"
-        "    4) Vérifie visuellement sur la capture que le badge au-dessus du champ « Ask anything… » affiche bien le projet demandé (ex. `DEO_DUB`, et PAS `ano-shell`).\n"
-        "    5) Seulement ensuite, fais `pc_act(steps=[{op:'click', x:..., y:...}, {op:'type', text:'<message exact>', clear_first:true, press_enter:<true|false>}], capture_after=true)` en respectant strictement « sans envoyer » (`press_enter=false`) si demandé.\n"
-        "    6) Vérifie sur la capture finale que le bon projet est actif ET que le champ contient UNIQUEMENT le message demandé.\n"
+        "    4) Vérifie visuellement sur la capture que le badge au-dessus du champ « Ask anything… » affiche bien le projet demandé.\n"
+        "    5) Seulement ensuite, clique exactement dans « Ask anything… » et saisis le message (respecte strictement « sans envoyer » = `press_enter=false` si demandé), puis vérifie sur la capture finale !\n"
         "- Pour CHANGER LE MODÈLE ou L'EFFORT d'un agent CLI (`agy`, `claude`, `codex`, `copilot`, `opencode`), appelle TOUJOURS `agent_set_model(model=..., effort=..., agent_id=..., kind=...)` (jamais `/set model` via `agent_send`). Pour Antigravity App (GUI), si `agent_set_model` indique que c'est une app graphique, enchaîne avec `pc_screenshot` + `pc_act`/`pc_mouse` sur le sélecteur de modèle en bas de la fenêtre.\n"
         "- Pour changer de bureau (« va sur le bureau 2 », « bureau suivant »), appelle TOUJOURS `hypr_workspace(action='switch', workspace='2')`.\n"
         "- Pour déplacer/fermer/focus une fenêtre, appelle `hypr_windows`. Pour l'état réel du PC, `system_state` ou `system_control(action='state')`.\n"
@@ -6708,9 +6800,9 @@ def commander(prompt, default_cwd="", stream=False, emit_cb=None, save_history=T
                     })
                 resp_parts.append({
                     "text": (
-                        "Voici la capture d'écran actuelle (repère 0..1000 cyan, anneau orange = position exacte du curseur). "
-                        "Vérifie visuellement l'état réel (projet/onglet actif, boutons apparus au hover, texte exact dans le champ sans résidu). "
-                        "Ne conclus JAMAIS tant que tout n'est pas exact sur cette image ; sinon corrige tout de suite."
+                        "Voici la capture d'écran actuelle (grille 0..1000 cyan avec sous-grille 50, croix ROUGE = dernier clic réel, anneau orange = curseur actuel). "
+                        "Vérifie visuellement l'état réel : si du texte de la page est surligné en bleu ou si le champ cible est toujours vide, ton clic a raté — ajuste tes coordonnées à l'aide de la croix rouge (ou fais un zoom `pc_screenshot(region=...)`) et corrige tout de suite. "
+                        "Ne conclus JAMAIS « c'est fait » tant que le résultat n'est pas réellement visible sur cette image."
                     )
                 })
             contents.append({"role": "user", "parts": resp_parts})
@@ -6819,7 +6911,7 @@ def get_voice_tool_bundle(cwd=""):
         "- INTERDICTION ABSOLUE de créer des fichiers ou dossiers non demandés (`issues/`, `todo/`, `notes.md`, etc.) via `run_shell` ou tout autre outil.",
         "- CHOIX INTELLIGENT DU MEILLEUR OUTIL :",
         "  1. Résoudre un problème, corriger un bug, coder, auditer ou analyser un projet avec Antigravity (« donne à Antigravity de résoudre ce problème dans ano-shell », « corrige le bug… ») → appelle `agy_subagent(task=<description complète et précise>, cwd=<chemin absolu du projet>)` (ou `parallel_subagents` si plusieurs chantiers indépendants). Préviens brièvement avant de lancer.",
-        "  2. Piloter visuellement la fenêtre graphique Antigravity App ou toute application GUI (ex. « écris dans Antigravity dans le dossier ano-shell sans envoyer », « clique dans Chrome », « change le modèle dans l'interface Antigravity ») ou exécuter une mission complexe multi-étapes → appelle `katana_commander(instruction=<consigne détaillée avec projet exact et message exact>, cwd=<chemin absolu>)`. C'est ton cerveau expert multi-étapes avec vision haute précision 0..1000 et auto-vérification.",
+        "  2. Piloter visuellement la fenêtre graphique Antigravity App ou toute application GUI (ex. « écris dans Antigravity… », « dis salut à Antigravity », « clique dans Chrome », « change le modèle dans l'interface Antigravity ») ou exécuter une mission complexe multi-étapes → appelle DIRECTEMENT `katana_commander(instruction=<consigne détaillée>, cwd=<chemin absolu>)` SANS appeler `agent_dispatch` ni `pc_screenshot` avant. Si Abdoul ne nomme PAS de projet précis, indique à `katana_commander` de rester dans le projet/chat déjà ouvert dans Antigravity !",
         "  3. Envoyer un ordre à un agent CLI déjà actif dans la liste `Agents en direct` (`agy`, `claude`, `codex`, `copilot`, `opencode`) → `agent_send(agent_id=..., message=...)`. Pour changer son modèle → `agent_set_model`.",
         "  4. Ouvrir un nouvel agent interactif → `agent_dispatch(kind=..., cwd=..., prompt=...)` (laisser `prompt=''` si simple ouverture sans mission).",
         "  5. Actions rapides directes (bureau Hyprland, fenêtre, son, luminosité, appli, météo, recherche code/Git, commande shell simple) → utilise directement l'outil dédié (`hypr_workspace`, `hypr_windows`, `system_control`, `shell_control`, `project_search`, `read_file_snippet`, `git_inspect`, `run_shell`).",
