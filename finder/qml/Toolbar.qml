@@ -115,7 +115,7 @@ Item {
                 anchors.right: parent.right
                 text: Finder.currentTitle
                 font.family: FinderTheme.fontFamily
-                font.pixelSize: 14.5
+                font.pixelSize: 14
                 font.weight: Font.DemiBold
                 color: FinderTheme.textPrimary
                 elide: Text.ElideRight
@@ -426,7 +426,7 @@ Item {
                     Layout.fillWidth: true
                     verticalAlignment: TextInput.AlignVCenter
                     font.family: FinderTheme.fontFamily
-                    font.pixelSize: 12.5
+                    font.pixelSize: 12
                     color: FinderTheme.textPrimary
                     selectionColor: FinderTheme.accent
                     clip: true
@@ -436,7 +436,7 @@ Item {
                         verticalAlignment: Text.AlignVCenter
                         text: "Rechercher"
                         font.family: FinderTheme.fontFamily
-                        font.pixelSize: 12.5
+                        font.pixelSize: 12
                         color: FinderTheme.textMuted
                         visible: searchInput.text.length === 0 && !searchInput.activeFocus
                     }

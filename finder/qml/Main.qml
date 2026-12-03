@@ -15,9 +15,12 @@ ApplicationWindow {
     flags: Qt.Window | Qt.FramelessWindowHint
 
     // Synchronisation du singleton FinderTheme avec le contrôleur C++
-    Binding { target: FinderTheme; property: "dark"; value: Finder.darkMode }
-    Binding { target: FinderTheme; property: "tahoe"; value: Finder.tahoeMode }
-    Binding { target: FinderTheme; property: "accent"; value: Finder.accentColor }
+    function syncTheme() {
+        FinderTheme.dark = Finder.darkMode
+        FinderTheme.tahoe = Finder.tahoeMode
+        FinderTheme.accent = Finder.accentColor
+    }
+    Component.onCompleted: syncTheme()
 
     property string renamingPath: ""
     property string toastText: ""
@@ -55,6 +58,9 @@ ApplicationWindow {
 
     Connections {
         target: Finder
+        function onThemeChanged() {
+            win.syncTheme()
+        }
         function onToastMessage(text, isError) {
             win.toastText = text
             win.toastError = isError
@@ -264,7 +270,7 @@ ApplicationWindow {
                 anchors.centerIn: parent
                 text: win.toastText
                 font.family: FinderTheme.fontFamily
-                font.pixelSize: 12.5
+                font.pixelSize: 12
                 font.weight: Font.Medium
                 color: win.toastError ? "#FFFFFF" : FinderTheme.textPrimary
             }

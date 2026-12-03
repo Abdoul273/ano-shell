@@ -112,7 +112,7 @@ Rectangle {
                     Text {
                         text: root.info.kindText || ""
                         font.family: FinderTheme.fontFamily
-                        font.pixelSize: 11.5
+                        font.pixelSize: 12
                         color: FinderTheme.textSecondary
                     }
                 }
@@ -150,7 +150,7 @@ Rectangle {
                 }
 
                 Text { text: "Emplacement"; font.pixelSize: 12; color: FinderTheme.textMuted }
-                Text { text: root.info.parent || "—"; font.pixelSize: 11.5; color: FinderTheme.textPrimary; Layout.fillWidth: true; elide: Text.ElideMiddle }
+                Text { text: root.info.parent || "—"; font.pixelSize: 12; color: FinderTheme.textPrimary; Layout.fillWidth: true; elide: Text.ElideMiddle }
 
                 Text { text: "Modifié"; font.pixelSize: 12; color: FinderTheme.textMuted }
                 Text { text: root.info.modifiedText || "—"; font.pixelSize: 12; color: FinderTheme.textPrimary; Layout.fillWidth: true }
@@ -177,7 +177,7 @@ Rectangle {
             ColumnLayout {
                 Layout.fillWidth: true
                 spacing: 6
-                Text { text: "Tags"; font.pixelSize: 11.5; font.weight: Font.DemiBold; color: FinderTheme.textSecondary }
+                Text { text: "Tags"; font.pixelSize: 12; font.weight: Font.DemiBold; color: FinderTheme.textSecondary }
                 Row {
                     spacing: 10
                     Repeater {
@@ -215,7 +215,7 @@ Rectangle {
                 visible: Boolean(root.info.isDir)
                 Layout.fillWidth: true
                 spacing: 6
-                Text { text: "Couleur du dossier"; font.pixelSize: 11.5; font.weight: Font.DemiBold; color: FinderTheme.textSecondary }
+                Text { text: "Couleur du dossier"; font.pixelSize: 12; font.weight: Font.DemiBold; color: FinderTheme.textSecondary }
                 Row {
                     spacing: 9
                     Repeater {

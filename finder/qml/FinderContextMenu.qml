@@ -63,7 +63,7 @@ Popup {
             Text {
                 text: label
                 font.family: FinderTheme.fontFamily
-                font.pixelSize: 12.5
+                font.pixelSize: 12
                 color: destructive ? "#FF453A"
                      : (rowEnabled && area.containsMouse ? "#FFFFFF" : FinderTheme.textPrimary)
                 Layout.fillWidth: true

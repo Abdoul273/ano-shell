@@ -305,7 +305,7 @@ Rectangle {
                                     Text {
                                         text: volRow.modelData.name
                                         font.family: FinderTheme.fontFamily
-                                        font.pixelSize: 12.5
+                                        font.pixelSize: 12
                                         font.weight: volRow.active ? Font.DemiBold : Font.Normal
                                         color: FinderTheme.textPrimary
                                         elide: Text.ElideRight
@@ -314,7 +314,7 @@ Rectangle {
                                     Text {
                                         text: volRow.modelData.freeText
                                         font.family: FinderTheme.fontFamily
-                                        font.pixelSize: 10.5
+                                        font.pixelSize: 10
                                         color: FinderTheme.textMuted
                                     }
                                 }
@@ -388,7 +388,7 @@ Rectangle {
                                 anchors.centerIn: parent
                                 text: Finder.trashCount
                                 font.family: FinderTheme.fontFamily
-                                font.pixelSize: 10.5
+                                font.pixelSize: 10
                                 font.weight: Font.DemiBold
                                 color: FinderTheme.textSecondary
                             }
@@ -446,7 +446,7 @@ Rectangle {
                             Text {
                                 text: tagRow.modelData.name
                                 font.family: FinderTheme.fontFamily
-                                font.pixelSize: 12.5
+                                font.pixelSize: 12
                                 font.weight: tagRow.active ? Font.DemiBold : Font.Normal
                                 color: FinderTheme.textPrimary
                                 Layout.fillWidth: true

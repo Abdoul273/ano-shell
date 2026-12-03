@@ -61,7 +61,7 @@ ColumnLayout {
                                 anchors.centerIn: parent
                                 text: modelData.name
                                 font.family: FinderTheme.fontFamily
-                                font.pixelSize: 11.5
+                                font.pixelSize: 12
                                 font.weight: index === Finder.breadcrumbs.length - 1 ? Font.DemiBold : Font.Normal
                                 color: index === Finder.breadcrumbs.length - 1 ? FinderTheme.textPrimary : FinderTheme.textSecondary
                             }
@@ -105,7 +105,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 horizontalAlignment: Text.AlignHCenter
                 font.family: FinderTheme.fontFamily
-                font.pixelSize: 11.5
+                font.pixelSize: 12
                 color: FinderTheme.textSecondary
                 text: {
                     const n = Finder.model.count

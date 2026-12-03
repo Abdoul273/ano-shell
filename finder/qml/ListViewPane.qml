@@ -51,7 +51,7 @@ ColumnLayout {
                     anchors.verticalCenter: parent.verticalCenter
                     text: "Nom" + (Finder.model.sortBy === "name" ? (Finder.model.sortAsc ? " ▴" : " ▾") : "")
                     font.family: FinderTheme.fontFamily
-                    font.pixelSize: 11.5
+                    font.pixelSize: 12
                     font.weight: Font.DemiBold
                     color: Finder.model.sortBy === "name" ? FinderTheme.textPrimary : FinderTheme.textSecondary
                 }
@@ -69,7 +69,7 @@ ColumnLayout {
                     anchors.verticalCenter: parent.verticalCenter
                     text: "Date de modification" + (Finder.model.sortBy === "date" ? (Finder.model.sortAsc ? " ▴" : " ▾") : "")
                     font.family: FinderTheme.fontFamily
-                    font.pixelSize: 11.5
+                    font.pixelSize: 12
                     font.weight: Font.DemiBold
                     color: Finder.model.sortBy === "date" ? FinderTheme.textPrimary : FinderTheme.textSecondary
                 }
@@ -88,7 +88,7 @@ ColumnLayout {
                     anchors.right: parent.right
                     text: "Taille" + (Finder.model.sortBy === "size" ? (Finder.model.sortAsc ? " ▴" : " ▾") : "")
                     font.family: FinderTheme.fontFamily
-                    font.pixelSize: 11.5
+                    font.pixelSize: 12
                     font.weight: Font.DemiBold
                     color: Finder.model.sortBy === "size" ? FinderTheme.textPrimary : FinderTheme.textSecondary
                 }
@@ -106,7 +106,7 @@ ColumnLayout {
                     anchors.verticalCenter: parent.verticalCenter
                     text: "Type" + (Finder.model.sortBy === "kind" ? (Finder.model.sortAsc ? " ▴" : " ▾") : "")
                     font.family: FinderTheme.fontFamily
-                    font.pixelSize: 11.5
+                    font.pixelSize: 12
                     font.weight: Font.DemiBold
                     color: Finder.model.sortBy === "kind" ? FinderTheme.textPrimary : FinderTheme.textSecondary
                 }
@@ -224,7 +224,7 @@ ColumnLayout {
                                 anchors.rightMargin: 6
                                 verticalAlignment: TextInput.AlignVCenter
                                 font.family: FinderTheme.fontFamily
-                                font.pixelSize: 12.5
+                                font.pixelSize: 12
                                 color: FinderTheme.textPrimary
                                 selectionColor: FinderTheme.accent
                                 clip: true

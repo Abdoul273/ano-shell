@@ -110,7 +110,7 @@ Flickable {
                             Text {
                                 text: colItem.name
                                 font.family: FinderTheme.fontFamily
-                                font.pixelSize: 12.5
+                                font.pixelSize: 12
                                 font.weight: colItem.selected ? Font.Medium : Font.Normal
                                 color: colItem.selected ? "#FFFFFF" : FinderTheme.textPrimary
                                 elide: Text.ElideRight
@@ -188,7 +188,7 @@ Flickable {
                     horizontalAlignment: Text.AlignHCenter
                     text: (root.previewMeta.kindText || "") + " — " + (root.previewMeta.sizeText || "")
                     font.family: FinderTheme.fontFamily
-                    font.pixelSize: 11.5
+                    font.pixelSize: 12
                     color: FinderTheme.textSecondary
                 }
 
@@ -204,13 +204,13 @@ Flickable {
                     columnSpacing: 10
                     rowSpacing: 6
 
-                    Text { text: "Modifié"; font.pixelSize: 11.5; color: FinderTheme.textMuted }
-                    Text { text: root.previewMeta.modifiedText || "—"; font.pixelSize: 11.5; color: FinderTheme.textPrimary; elide: Text.ElideRight; Layout.fillWidth: true }
+                    Text { text: "Modifié"; font.pixelSize: 12; color: FinderTheme.textMuted }
+                    Text { text: root.previewMeta.modifiedText || "—"; font.pixelSize: 12; color: FinderTheme.textPrimary; elide: Text.ElideRight; Layout.fillWidth: true }
 
-                    Text { visible: (root.previewMeta.dimensions || "").length > 0; text: "Dimensions"; font.pixelSize: 11.5; color: FinderTheme.textMuted }
-                    Text { visible: (root.previewMeta.dimensions || "").length > 0; text: root.previewMeta.dimensions || ""; font.pixelSize: 11.5; color: FinderTheme.textPrimary }
+                    Text { visible: (root.previewMeta.dimensions || "").length > 0; text: "Dimensions"; font.pixelSize: 12; color: FinderTheme.textMuted }
+                    Text { visible: (root.previewMeta.dimensions || "").length > 0; text: root.previewMeta.dimensions || ""; font.pixelSize: 12; color: FinderTheme.textPrimary }
 
-                    Text { text: "Droits"; font.pixelSize: 11.5; color: FinderTheme.textMuted }
+                    Text { text: "Droits"; font.pixelSize: 12; color: FinderTheme.textMuted }
                     Text { text: root.previewMeta.permissions || "—"; font.family: FinderTheme.monoFamily; font.pixelSize: 11; color: FinderTheme.textPrimary }
                 }
 

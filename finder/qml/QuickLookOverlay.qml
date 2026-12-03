@@ -111,7 +111,7 @@ Rectangle {
                         horizontalAlignment: Text.AlignHCenter
                         text: root.meta.name || ""
                         font.family: FinderTheme.fontFamily
-                        font.pixelSize: 13.5
+                        font.pixelSize: 14
                         font.weight: Font.DemiBold
                         color: FinderTheme.textPrimary
                         elide: Text.ElideMiddle
@@ -234,7 +234,7 @@ Rectangle {
                             ? (root.meta.sizeText + "  •  " + root.meta.dimensions)
                             : (root.meta.sizeText || "")
                         font.family: FinderTheme.fontFamily
-                        font.pixelSize: 11.5
+                        font.pixelSize: 12
                         color: FinderTheme.textSecondary
                     }
 
