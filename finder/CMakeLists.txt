@@ -9,9 +9,11 @@ endif()
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Qml Quick QuickControls2 Svg)
 
-set(CMAKE_AUTOMOC ON)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    qt_standard_project_setup(REQUIRES 6.8)
+endif()
 
-qt_standard_project_setup(REQUIRES 6.8)
+set(CMAKE_AUTOMOC ON)
 
 qt_add_executable(ano-finder
     src/main.cpp
