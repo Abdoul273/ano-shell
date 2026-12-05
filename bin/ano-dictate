@@ -7,7 +7,8 @@
 
 Architecture hybride fiable (2026-11) :
   - Capture PipeWire 16 kHz mono (pw-record) avec détection vocale adaptative.
-  - À chaque phrase (pause 0.9 s) et à la fin (Entrée / clic), transcrit le segment audio
+  - À chaque phrase (pause 0.9 s), transcrit le segment audio puis, après une vraie fin de
+    parole (1.4 s de silence), ferme et insère automatiquement le texte.
     via l'API REST Gemini (gemini-2.5-flash -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite
     -> gemini-flash-latest) : latence ~0.8-1.5 s, ponctuation française propre, zéro blocage
     du websocket Live.
@@ -51,6 +52,7 @@ DEFAULTS = {
     "language": "fr-FR",
     "mode": "SMART",
     "insert": "type",
+    "auto_submit_silence_ms": 1400,
     "api_key": "",
 }
 RATE = 16000
@@ -418,6 +420,15 @@ class Dictation:
         loud_run = 0
         silence = 0
         in_turn = False
+        awaiting_auto_submit = False
+        post_turn_silence = 0
+        try:
+            auto_submit_silence_ms = max(
+                END_SILENCE_MS,
+                int(self.cfg.get("auto_submit_silence_ms", 1400)),
+            )
+        except (TypeError, ValueError):
+            auto_submit_silence_ms = 1400
         preroll: list[bytes] = []
         turn_buf = bytearray()
         all_buf = bytearray()
@@ -442,6 +453,17 @@ class Dictation:
                 # Seuil sensible et adaptatif (capte même un micro portable calme)
                 loud = rms > max(0.0040, noise * 2.1)
                 if not in_turn:
+                    # Une phrase a été reconnue : si le silence se prolonge, la dictée
+                    # se termine seule et colle le texte. Une reprise de voix annule la
+                    # fermeture afin de ne pas couper une hésitation naturelle.
+                    if awaiting_auto_submit:
+                        if loud:
+                            awaiting_auto_submit = False
+                            post_turn_silence = 0
+                        else:
+                            post_turn_silence += CHUNK_MS
+                            if post_turn_silence + END_SILENCE_MS >= auto_submit_silence_ms:
+                                break
                     if not loud:
                         noise = noise * 0.94 + rms * 0.06
                     preroll = (preroll + [pcm])[-PREROLL:]
@@ -457,12 +479,15 @@ class Dictation:
 
                 turn_buf.extend(pcm)
                 silence = 0 if loud else silence + CHUNK_MS
-                if silence >= END_SILENCE_MS or len(turn_buf) >= RATE * 2 * (MAX_TURN_MS // 1000):
+                ended_by_silence = silence >= END_SILENCE_MS
+                if ended_by_silence or len(turn_buf) >= RATE * 2 * (MAX_TURN_MS // 1000):
                     self.schedule_segment(bytes(turn_buf))
                     turn_buf = bytearray()
                     in_turn = False
                     loud_run = 0
                     silence = 0
+                    awaiting_auto_submit = ended_by_silence
+                    post_turn_silence = 0
                     emit(stage="state", state="ecoute")
 
             cmd = commands.result() if commands.done() else "stop"
