@@ -38,8 +38,9 @@ def test_pick_region_rounds_to_even_and_handles_cancel() -> None:
 
     with mock.patch("shutil.which", return_value="/usr/bin/slurp"), mock.patch(
         "subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "slurp")
-    ):
+    ) as mock_out:
         assert rec._pick_region("slurp") is None
+        assert mock_out.call_args.kwargs.get("stdin") is subprocess.DEVNULL
 
 
 def test_record_lifecycle_start_pause_stop_and_restart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

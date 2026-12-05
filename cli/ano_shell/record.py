@@ -340,7 +340,12 @@ def _pick_region(region_arg: str) -> tuple[str, tuple[int, int, int, int]] | Non
             )
             return None
         try:
-            region = subprocess.check_output(["slurp", "-f", "%wx%h+%x+%y"], text=True, stderr=subprocess.DEVNULL).strip()
+            region = subprocess.check_output(
+                ["slurp", "-f", "%wx%h+%x+%y"],
+                stdin=subprocess.DEVNULL,
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
         except (OSError, subprocess.CalledProcessError):
             # Sélection annulée à la touche Échap : sortie propre sans erreur
             return None
