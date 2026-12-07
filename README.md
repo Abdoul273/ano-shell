@@ -38,22 +38,42 @@ Custom Qt6 GLSL refractive shaders, Dynamic Island iOS 27, macOS-style Control C
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/screenshots/kitty-nautilus-glass.webp" alt="Liquid Glass Kitty terminal with Fastfetch and Starship alongside translucent GTK4 Nautilus" />
-      <br /><sub><b>Glass Terminal &amp; GTK4 Apps</b> — Hyprland tiling with Kitty Liquid Glass (pill tab bar, Fastfetch, Starship) &amp; translucent Nautilus</sub>
+      <img src="docs/screenshots/kitty-nautilus-glass.webp" alt="Liquid Glass Kitty terminal with Fastfetch and Starship" />
+      <br /><sub><b>Glass Terminal · Kitty</b> — Hyprland tiling with Kitty Liquid Glass, Fastfetch, Fish &amp; Starship</sub>
     </td>
     <td width="50%">
-      <img src="docs/screenshots/island-info-hud.webp" alt="Expanded Dynamic Island showing live rolling clock, weather, battery and system status with Liquid Glass Dock" />
-      <br /><sub><b>Dynamic Island · Live Info HUD</b> — Rolling clock, live weather, battery telemetry, system pills &amp; auto-hiding Liquid Glass Dock</sub>
+      <img src="docs/screenshots/nautilus-glass.webp" alt="Translucent GTK4 Nautilus file manager in Liquid Glass" />
+      <br /><sub><b>Translucent GTK4 Apps</b> — Native GTK4/Libadwaita Nautilus &amp; File Chooser Portal themed to match Liquid Glass</sub>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/screenshots/clock-pomodoro-glass.webp" alt="Refractive Liquid Glass Clock and Pomodoro drop popup bending background light over Golden Gate" />
+      <img src="docs/screenshots/island-info-hud.webp" alt="Expanded Dynamic Island showing live rolling clock, weather, battery and system status with Liquid Glass Dock" />
+      <br /><sub><b>Dynamic Island · Live Info HUD</b> — Rolling clock, live weather, battery telemetry, system pills &amp; auto-hiding Liquid Glass Dock</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/island-perf-hud.webp" alt="Dynamic Island live Performance and Processes HUD with Liquid Glass Dock" />
+      <br /><sub><b>Dynamic Island · Performance &amp; Processes</b> — Live CPU, RAM, GPU, network telemetry &amp; top processes with Liquid Glass Dock</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/spotlight-glass.webp" alt="Refractive Liquid Glass Spotlight launcher" />
+      <br /><sub><b>Liquid Glass Spotlight</b> — Instant app launcher, calculator, clipboard &amp; command palette (<code>Super + Space</code>)</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/wallpaper-picker-glass.webp" alt="Spotlight interactive wallpaper carousel in Liquid Glass" />
+      <br /><sub><b>Interactive Wallpaper Carousel</b> — Live Material You palette switching directly from Spotlight (<code>&gt;&gt;wallpaper</code>)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/clock-pomodoro-glass.webp" alt="Refractive Liquid Glass Clock and Pomodoro drop popup" />
       <br /><sub><b>Optical Refraction Glass Drops</b> — Clock, Timer, Stopwatch &amp; Pomodoro morphing out of the Island with real-time edge refraction</sub>
     </td>
     <td width="50%">
-      <img src="docs/screenshots/island-timer-hud.webp" alt="Dynamic Island active Focus Timer card in Liquid Glass" />
-      <br /><sub><b>Dynamic Island · Active Focus Timer</b> — Live countdown progress, quick +1/+5 min actions, and seamless glass card transitions</sub>
+      <img src="docs/screenshots/notifications-glass.webp" alt="Liquid Glass Notification Center with grouped app alerts" />
+      <br /><sub><b>Notification Center</b> — Grouped, interactive Liquid Glass alerts with quick actions and history</sub>
     </td>
   </tr>
   <tr>

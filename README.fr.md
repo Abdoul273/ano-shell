@@ -38,22 +38,42 @@ Shaders GLSL Qt6 réfractifs sur mesure, Dynamic Island iOS 27, Centre de contr�
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/screenshots/kitty-nautilus-glass.webp" alt="Terminal Kitty Liquid Glass avec Fastfetch et Starship à côté de Nautilus GTK4 translucide" />
-      <br /><sub><b>Terminal &amp; Applis GTK4 en verre</b> — Tiling Hyprland avec Kitty Liquid Glass (onglets pilules, Fastfetch, Starship) &amp; Nautilus translucide</sub>
+      <img src="docs/screenshots/kitty-nautilus-glass.webp" alt="Terminal Kitty Liquid Glass avec Fastfetch et Starship" />
+      <br /><sub><b>Terminal en verre · Kitty</b> — Tiling Hyprland avec Kitty Liquid Glass, Fastfetch, Fish &amp; Starship</sub>
     </td>
     <td width="50%">
-      <img src="docs/screenshots/island-info-hud.webp" alt="Dynamic Island déployée affichant horloge roulante, météo, batterie et état système avec Dock Liquid Glass" />
-      <br /><sub><b>Dynamic Island · Vue Infos en direct</b> — Horloge roulante, météo en direct, batterie, pastilles d'état &amp; Dock Liquid Glass</sub>
+      <img src="docs/screenshots/nautilus-glass.webp" alt="Gestionnaire de fichiers Nautilus GTK4 translucide en Liquid Glass" />
+      <br /><sub><b>Applis GTK4 translucides</b> — Nautilus GTK4/Libadwaita &amp; portail de fichiers harmonisés en Liquid Glass</sub>
     </td>
   </tr>
   <tr>
     <td width="50%">
-      <img src="docs/screenshots/clock-pomodoro-glass.webp" alt="Goutte de verre réfractive Horloge et Pomodoro déformant optiquement le pont en arrière-plan" />
+      <img src="docs/screenshots/island-info-hud.webp" alt="Dynamic Island déployée affichant horloge roulante, météo, batterie et état système avec Dock Liquid Glass" />
+      <br /><sub><b>Dynamic Island · Vue Infos en direct</b> — Horloge roulante, météo en direct, batterie, pastilles d'état &amp; Dock Liquid Glass</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/island-perf-hud.webp" alt="Dynamic Island vue Performances et Processus en direct avec Dock Liquid Glass" />
+      <br /><sub><b>Dynamic Island · Performances &amp; Processus</b> — Télémétrie CPU, RAM, GPU, réseau &amp; processus en direct avec Dock Liquid Glass</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/spotlight-glass.webp" alt="Lanceur Spotlight réfractif en Liquid Glass" />
+      <br /><sub><b>Spotlight Liquid Glass</b> — Lanceur instantané, calculatrice, presse-papiers &amp; palette de commandes (<code>Super + Espace</code>)</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/wallpaper-picker-glass.webp" alt="Carrousel interactif de fonds d'écran dans Spotlight Liquid Glass" />
+      <br /><sub><b>Carrousel de fonds d'écran</b> — Changement de palette Material You en direct depuis Spotlight (<code>&gt;&gt;wallpaper</code>)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/clock-pomodoro-glass.webp" alt="Goutte de verre réfractive Horloge et Pomodoro" />
       <br /><sub><b>Gouttes de verre réfractives</b> — Horloge, Minuteur, Chrono &amp; Pomodoro qui sortent de l'île avec réfraction optique en temps réel</sub>
     </td>
     <td width="50%">
-      <img src="docs/screenshots/island-timer-hud.webp" alt="Dynamic Island avec carte Minuteur Deep Focus active en Liquid Glass" />
-      <br /><sub><b>Dynamic Island · Minuteur &amp; Focus</b> — Compte à rebours lumineux, actions rapides +1/+5 min et transitions fluides en verre</sub>
+      <img src="docs/screenshots/notifications-glass.webp" alt="Centre de notifications Liquid Glass avec alertes groupées par application" />
+      <br /><sub><b>Centre de notifications</b> — Alertes groupées et interactives en Liquid Glass avec actions rapides et historique</sub>
     </td>
   </tr>
   <tr>
