@@ -102,6 +102,12 @@ Shaders GLSL Qt6 réfractifs sur mesure, Dynamic Island iOS 27, Centre de contr�
       <br /><sub><b>Agent OS · Studio Multi-Agents façon Katana</b> — Canvas spatial Liquid Glass, inspecteur d'activité en direct &amp; déploiement d'escouade pour Antigravity, Claude Code, Codex, Copilot &amp; OpenCode (<code>Super + Maj + A</code>)</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/screenshots/note10-repair.webp" alt="Réparation Samsung Galaxy Note 10 — écran en mode download avec message de récupération d'urgence Smart Switch" width="100%" />
+      <br /><sub><b>Note 10 Repair</b> — Samsung Galaxy Note 10 en mode download affichant l'écran de récupération d'urgence Smart Switch</sub>
+    </td>
+  </tr>
 </table>
 
 ---

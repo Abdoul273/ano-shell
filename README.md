@@ -102,6 +102,12 @@ Custom Qt6 GLSL refractive shaders, Dynamic Island iOS 27, macOS-style Control C
       <br /><sub><b>Agent OS · Katana-Style Multi-Agent Studio</b> — Spatial Liquid Glass canvas, live activity inspector &amp; parallel Squad dispatch for Antigravity, Claude Code, Codex, Copilot &amp; OpenCode (<code>Super + Shift + A</code>)</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/screenshots/note10-repair.webp" alt="Samsung Galaxy Note 10 repair — download mode screen with Smart Switch emergency recovery message" width="100%" />
+      <br /><sub><b>Note 10 Repair</b> — Samsung Galaxy Note 10 in download mode showing the Smart Switch emergency recovery screen</sub>
+    </td>
+  </tr>
 </table>
 
 ---
