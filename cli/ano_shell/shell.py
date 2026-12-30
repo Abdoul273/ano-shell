@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
 import time
@@ -98,8 +99,24 @@ def run_shell(args: Namespace) -> int:
         return subprocess.run(cmd, check=False).returncode
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
-    if proc.stdout:
-        for line in proc.stdout:
-            if f"Cannot open: file://{app_cache_dir}/imagecache/" not in line:
-                print(line, end="")
-    return proc.wait()
+
+    # Avec KillMode=process dans ano-shell.service, systemd n'envoie SIGTERM qu'à ce wrapper :
+    # on le relaie proprement à Quickshell lors d'un arrêt/redémarrage volontaire du service.
+    def _forward_signal(signum: int, _frame: object) -> None:
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    prev_term = signal.signal(signal.SIGTERM, _forward_signal)
+    prev_int = signal.signal(signal.SIGINT, _forward_signal)
+    try:
+        if proc.stdout:
+            for line in proc.stdout:
+                if f"Cannot open: file://{app_cache_dir}/imagecache/" not in line:
+                    print(line, end="")
+        return proc.wait()
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)

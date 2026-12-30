@@ -7,6 +7,8 @@ Type=exec
 ExecStart=/bin/sh -c 'exec "$(command -v ano-shell || echo "%h/.local/bin/ano-shell")" shell'
 Restart=on-failure
 RestartSec=2
+# Ne jamais tuer les applications lancées depuis le shell si ano-shell redémarre ou crashe.
+KillMode=process
 
 [Install]
 WantedBy=hyprland-session.target

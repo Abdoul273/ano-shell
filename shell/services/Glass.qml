@@ -36,10 +36,14 @@ Singleton {
     readonly property bool lazyPanels: !ultra
     readonly property bool ecoOnBattery: !ultra
     readonly property bool ios: panels && style === "ios"
-    // Verre optique net façon iOS 27 / macOS 27 : tout l'intérieur des panneaux (sur le bureau
-    // comme au-dessus des fenêtres) réfracte la scène réelle nette. Sur batterie, la capture
-    // bascule en mode événementiel 0 FPS continu avec liquidios-fast sans jamais perdre la netteté.
+    // Verre optique net façon iOS 27 / macOS 27 : réfracte le fond d'écran net partout.
+    // Sur les fenêtres ouvertes, la capture live par ScreencopyView (hyprland-toplevel-export-v1)
+    // peut provoquer une erreur fatale Wayland « invalid object » lors de l'ouverture/fermeture
+    // d'une fenêtre (ex. VirtualBox, scrcpy/ADB) : elle est donc désactivée par défaut
+    // (repli natif sur le flou Hyprland sans flash ni crash).
+    // Activable à la main via `"windowCapture": true` dans ~/.config/ano-shell/glass.json.
     readonly property bool clear: ios
+    readonly property bool clearWindows: clear && opts.windowCapture
     // Le verre montre aussi le fond animé (2ᵉ lecture de la vidéo, sur secteur seulement et hors mode eco).
     readonly property bool clearVideo: clear && perfMode !== "eco"
     // Boutons et interrupteurs façon macOS (reflet, liseré, curseur lentille). false = style d'origine.
@@ -120,6 +124,7 @@ Singleton {
             property string gtk: "nautilus"
             property real density: 0.5
             property string performance: "auto"
+            property bool windowCapture: false
         }
     }
 }

@@ -11,13 +11,22 @@ Searcher {
     function launch(entry: DesktopEntry): void {
         appDb.incrementFrequency(entry.id);
 
-        if (entry.runInTerminal)
-            Quickshell.execDetached({
-                command: [...GlobalConfig.general.apps.terminal, `${Quickshell.shellDir}/assets/wrap_term_launch.sh`, ...entry.command],
-                workingDirectory: entry.workingDirectory
-            });
-        else
+        const baseCmd = entry.runInTerminal
+            ? [...GlobalConfig.general.apps.terminal, `${Quickshell.shellDir}/assets/wrap_term_launch.sh`, ...entry.command]
+            : (entry.command ?? []);
+
+        if (baseCmd.length > 0) {
+            const opts = {
+                // Isole chaque application dans son propre scope systemd pour qu'elle survive
+                // à tout redémarrage ou crash éventuel d'ano-shell.
+                command: ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", ...baseCmd]
+            };
+            if (entry.workingDirectory)
+                opts.workingDirectory = entry.workingDirectory;
+            Quickshell.execDetached(opts);
+        } else {
             entry.execute();
+        }
     }
 
     function search(search: string): var {

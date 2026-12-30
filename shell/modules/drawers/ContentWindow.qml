@@ -646,10 +646,10 @@ StyledWindow {
             || panels.popouts.hasCurrent
             || panels.notifications.height > 0;
     }
-    readonly property bool liveSceneActive: Glass.clear && root.panelOpen && !root.hasFullscreen && !(UPower.onBattery && Glass.ecoOnBattery)
+    readonly property bool liveSceneActive: Glass.clearWindows && root.panelOpen && !root.hasFullscreen && !(UPower.onBattery && Glass.ecoOnBattery)
 
     function captureWindowsOnce(): void {
-        if (!Glass.clear)
+        if (!Glass.clearWindows)
             return;
         const n = liveWinsRepeater.count;
         for (let i = 0; i < n; i++) {
@@ -701,13 +701,13 @@ StyledWindow {
             }
         }
 
-        // Fenêtres ouvertes composées par-dessus le fond d'écran pour que tout panneau
-        // (Dynamic Island, Centre de contrôle, Spotlight, Dock, Nexus…) réfracte l'image
-        // nette réelle des applications dessous comme sur iOS 27 / macOS 27.
+        // Fenêtres ouvertes composées par-dessus le fond d'écran uniquement si
+        // Glass.windowCapture est activé (désactivé par défaut pour éviter les erreurs
+        // fatales Wayland « invalid object » sur hyprland-toplevel-export-v1).
         Repeater {
             id: liveWinsRepeater
 
-            model: root.visibleWindows
+            model: Glass.clearWindows ? root.visibleWindows : []
 
             Item {
                 id: winSceneItem
@@ -715,10 +715,10 @@ StyledWindow {
                 required property var modelData
                 readonly property var toplevel: modelData.toplevel
                 readonly property var ipc: toplevel?.lastIpcObject ?? ({})
-                readonly property bool ready: winCapture.hasContent && width > 0 && height > 0
+                readonly property bool ready: winCapture.hasContent && !winCapture.captureStopped && width > 0 && height > 0
 
                 function grabFrame(): void {
-                    if (!winCapture.live && winCapture.captureSource)
+                    if (!winCapture.live && !winCapture.captureStopped && winCapture.captureSource && width > 0 && height > 0)
                         winCapture.captureFrame();
                 }
 
@@ -763,13 +763,17 @@ StyledWindow {
                     ScreencopyView {
                         id: winCapture
 
+                        property bool captureStopped: false
+
                         anchors.fill: parent
                         paintCursor: false
-                        captureSource: Glass.clear ? (winSceneItem.toplevel?.wayland ?? null) : null // qmllint disable unresolved-type
-                        live: root.liveSceneActive
+                        captureSource: (Glass.clearWindows && winSceneItem.width > 0 && winSceneItem.height > 0) ? (winSceneItem.toplevel?.wayland ?? null) : null // qmllint disable unresolved-type
+                        live: root.liveSceneActive && !captureStopped
                         constraintSize.width: Math.max(1, Math.round(winSceneItem.width * wallpaperImg.resScale))
                         constraintSize.height: Math.max(1, Math.round(winSceneItem.height * wallpaperImg.resScale))
 
+                        onCaptureSourceChanged: captureStopped = false
+                        onStopped: captureStopped = true
                         onHasContentChanged: {
                             sceneRefresh.restart();
                             maskRefresh.restart();
@@ -813,7 +817,7 @@ StyledWindow {
 
         // Au repos sur secteur : synchronisation douce de l'île et du Dock (0 FPS sur batterie)
         Timer {
-            running: Glass.clear && !root.panelOpen && !root.hasFullscreen && !UPower.onBattery && liveWinsRepeater.count > 0
+            running: Glass.clearWindows && !root.panelOpen && !root.hasFullscreen && !UPower.onBattery && liveWinsRepeater.count > 0
             repeat: true
             interval: 2200
             onTriggered: root.captureWindowsOnce()
@@ -872,7 +876,7 @@ StyledWindow {
                 required property int index
                 readonly property var ipc: modelData.toplevel?.lastIpcObject ?? ({})
                 readonly property Item sceneItem: liveWinsRepeater.count > index ? liveWinsRepeater.itemAt(index) : null
-                readonly property bool captured: Glass.clear && (sceneItem?.ready ?? false)
+                readonly property bool captured: Glass.clearWindows && (sceneItem?.ready ?? false)
 
                 x: (ipc.at?.[0] ?? 0) - (root.monitor?.x ?? 0)
                 y: (ipc.at?.[1] ?? 0) - (root.monitor?.y ?? 0)
@@ -923,16 +927,19 @@ StyledWindow {
 
         function onFocusedWorkspaceChanged(): void {
             maskRefresh.restart();
-            sceneTrigger.restart();
+            if (Glass.clearWindows)
+                sceneTrigger.restart();
         }
 
         function onActiveWsIdChanged(): void {
             maskRefresh.restart();
-            sceneTrigger.restart();
+            if (Glass.clearWindows)
+                sceneTrigger.restart();
         }
 
         function onActiveToplevelChanged(): void {
-            sceneTrigger.restart();
+            if (Glass.clearWindows)
+                sceneTrigger.restart();
         }
     }
 
@@ -941,7 +948,8 @@ StyledWindow {
 
         function onValuesChanged(): void {
             maskRefresh.restart();
-            sceneTrigger.restart();
+            if (Glass.clearWindows)
+                sceneTrigger.restart();
         }
     }
 
@@ -950,7 +958,8 @@ StyledWindow {
 
         function onActiveWorkspaceChanged(): void {
             maskRefresh.restart();
-            sceneTrigger.restart();
+            if (Glass.clearWindows)
+                sceneTrigger.restart();
         }
     }
 

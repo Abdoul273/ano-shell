@@ -268,7 +268,20 @@ Item {
     function launch(item: var): void {
         if (!item.entry)
             return;
-        item.entry.execute();
+        const entry = item.entry;
+        const baseCmd = entry.command ?? [];
+        if (baseCmd.length > 0) {
+            const opts = {
+                // Isole chaque application dans son propre scope systemd pour qu'elle survive
+                // à tout redémarrage ou crash éventuel d'ano-shell.
+                command: ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", ...baseCmd]
+            };
+            if (entry.workingDirectory)
+                opts.workingDirectory = entry.workingDirectory;
+            Quickshell.execDetached(opts);
+        } else {
+            entry.execute();
+        }
         const l = Object.assign({}, launching);
         l[item.id] = Date.now();
         launching = l;
