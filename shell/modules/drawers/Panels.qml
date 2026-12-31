@@ -322,7 +322,7 @@ Item {
                     island: root.island
 
                     anchors.horizontalCenter: parent.horizontalCenter
-                    y: Math.round(parent.height * 0.2)
+                    y: 54
                 }
             }
         }

@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""Dictée façon macOS pour Caelestia / Ano Shell (Super + Maj + D).
+"""Dictée vocale temps réel pour Ano Shell (Super + Maj + D).
 
-    ano-dictate                session pilotée par le shell (JSON lignes)
-    ano-dictate --stdout-only  transcrit et émet done sans taper dans la fenêtre (pour Agent OS)
-    ano-dictate --file a.wav   test : transcrit un fichier audio
+    ano-dictate                session temps réel pilotée par le shell (JSON lignes)
+    ano-dictate --stdout-only  transcrit en direct sur stdout sans taper (Agent OS)
+    ano-dictate --file a.wav   test hors-micro : transcrit un fichier WAV en streaming
 
-Architecture hybride fiable (2026-11) :
-  - Capture PipeWire 16 kHz mono (pw-record) avec détection vocale adaptative.
-  - À chaque phrase (pause 0.9 s), transcrit le segment audio puis, après une vraie fin de
-    parole (1.4 s de silence), ferme et insère automatiquement le texte.
-    via l'API REST Gemini (gemini-2.5-flash -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite
-    -> gemini-flash-latest) : latence ~0.8-1.5 s, ponctuation française propre, zéro blocage
-    du websocket Live.
-  - À la fin (sauf --stdout-only), refocalise la fenêtre d'origine (compatible Hyprland Lua
-    et Hyprland standard) puis tape le texte (wtype, repli wl-copy + Ctrl+V ydotool).
+Architecture temps réel (2026-12) :
+  1. Capture micro PipeWire 16 kHz mono (pw-cat --raw, latence 64 ms) démarrée à t=0
+     avec pré-tampon mémoire pendant le handshake (zéro mot perdu au démarrage).
+  2. Moteur principal : Gemini Live Audio Natif (`gemini-2.5-flash-native-audio-latest`)
+     avec VAD serveur désactivé (`automatic_activity_detection.disabled=True` +
+     `activity_start`) : transcription streaming mot-à-mot toutes les ~150-250 ms,
+     ponctuation/majuscules naturelles, support des pauses longues, ~0 % CPU local.
+  3. Repli temps réel hors-ligne : Vosk local (`vosk-model-small-fr-0.22`) si réseau
+     ou Gemini Live indisponible ; repli ultime Gemini REST.
+  4. Écriture en direct dans le champ actif (`LiveTyper`) au fil des mots sans voler le
+     focus : `wtype` natif sur Wayland (UTF-8 complet, zéro presse-papiers), `ydotool`
+     ASCII ou collage presse-papiers propre (restauration unique + nettoyage `cliphist`)
+     sur XWayland / Electron / terminaux.
 """
 
 import array
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import math
@@ -41,7 +46,15 @@ except ImportError:  # Python 3.13+ sans audioop-lts
 
 HOME = Path.home()
 CONFIG = HOME / ".config/ano-dictate/config.json"
+LEGACY_CONFIG = HOME / ".config/caelestia-dictate/config.json"
+
+LIVE_MODELS = [
+    "models/gemini-2.5-flash-native-audio-latest",
+    "models/gemini-2.5-flash-native-audio-preview-12-2025",
+]
+
 DEFAULTS = {
+    "live_models": list(LIVE_MODELS),
     "models": [
         "gemini-2.5-flash",
         "gemini-3.5-flash-lite",
@@ -52,15 +65,21 @@ DEFAULTS = {
     "language": "fr-FR",
     "mode": "SMART",
     "insert": "type",
-    "auto_submit_silence_ms": 1400,
+    "live_type": True,
+    "auto_stop_silence_ms": 4500,
+    "idle_timeout_ms": 15000,
+    "word_flush_ms": 300,
     "api_key": "",
+    "vosk_model": "",
 }
+
 RATE = 16000
-CHUNK_MS = 100
-CHUNK = RATE * 2 * CHUNK_MS // 1000
+CHUNK_MS = 64
+CHUNK = RATE * 2 * CHUNK_MS // 1000  # 2048 octets (64 ms PCM16 16 kHz)
+SILENCE_HINT_MS = 1800
 END_SILENCE_MS = 950
 MAX_TURN_MS = 20_000
-PREROLL = 5
+PREROLL = 8
 
 TERMINAL_CLASSES = {
     "kitty",
@@ -82,6 +101,12 @@ TERMINAL_CLASSES = {
     "terminator",
     "xfce4-terminal",
 }
+
+VOSK_CANDIDATES = (
+    HOME / ".cache/anogpt/models/vosk-model-small-fr-0.22",
+    HOME / ".local/share/vosk-models/vosk-model-small-fr-0.22",
+    HOME / ".local/share/vosk-models/vosk-model-fr-0.22",
+)
 
 
 def pcm16_rms_int(pcm: bytes | bytearray | memoryview) -> int:
@@ -114,21 +139,43 @@ def _input_env() -> dict[str, str]:
     return env
 
 
+def _active_keyboard_is_us() -> bool:
+    """Vérifie si la disposition clavier active sous Hyprland est US QWERTY (pour ydotool type)."""
+    try:
+        out = subprocess.run(
+            ["hyprctl", "devices", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=1.2,
+            check=False,
+        )
+        data = json.loads(out.stdout or "{}")
+        for kb in data.get("keyboards") or []:
+            km = str(kb.get("active_keymap") or "").lower()
+            lay = str(kb.get("layout") or "").lower()
+            if km or lay:
+                return ("english (us)" in km) or lay.startswith("us")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return False
+
+
 def load_config() -> dict:
     cfg = dict(DEFAULTS)
-    try:
-        user = json.loads(CONFIG.read_text())
-        if isinstance(user, dict):
-            cfg.update(user)
-    except (OSError, ValueError):
-        pass
+    for path in (LEGACY_CONFIG, CONFIG):
+        try:
+            user = json.loads(path.read_text())
+            if isinstance(user, dict):
+                cfg.update(user)
+        except (OSError, ValueError):
+            pass
     if not cfg.get("api_key"):
         cfg["api_key"] = os.environ.get("GEMINI_API_KEY", "")
     if not cfg.get("api_key"):
         for p, k in (
             (HOME / ".config/caelestia-write/config.json", "api_key"),
-            (HOME / "OUTILS/ANO-GPT/config/api_keys.json", "gemini_api_key"),
             (HOME / "OUTILS/ANO-GPT/config/api_keys.json", "gemini_live_api_key"),
+            (HOME / "OUTILS/ANO-GPT/config/api_keys.json", "gemini_api_key"),
         ):
             if p.is_file():
                 try:
@@ -148,7 +195,13 @@ def emit(**msg) -> None:
 
 def active_window_info() -> dict:
     try:
-        out = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=2, check=False)
+        out = subprocess.run(
+            ["hyprctl", "activewindow", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
         data = json.loads(out.stdout or "{}")
         if not isinstance(data, dict):
             return {"address": "", "class": "", "xwayland": False}
@@ -184,10 +237,9 @@ def pcm_to_wav_bytes(pcm: bytes) -> bytes:
 
 
 def transcribe_pcm_sync(pcm: bytes, cfg: dict) -> tuple[str, str]:
-    """Transcrit un buffer PCM 16kHz mono via Gemini REST multimodal (rapide et fiable)."""
-    if not pcm or len(pcm) < RATE // 2:  # < 0.25 s
+    """Transcrit un buffer PCM 16 kHz mono via Gemini REST multimodal (repli)."""
+    if not pcm or len(pcm) < RATE // 2:
         return "", ""
-    # Vérifier qu'il y a un minimum de signal audio
     if pcm16_rms_int(pcm) < 35:
         return "", ""
     api_key = cfg.get("api_key", "")
@@ -242,24 +294,31 @@ def transcribe_pcm_sync(pcm: bytes, cfg: dict) -> tuple[str, str]:
     return "", last_err or "API Gemini indisponible"
 
 
+# ── Injection texte (Wayland natif, XWayland, Terminaux) ──────────────────────
+
+
 def focus_window(window: str) -> None:
     if not window:
         return
     addr = window if window.startswith("0x") else f"0x{window}"
-    # Hyprland Lua (caelestia) ou Hyprland standard
     r = subprocess.run(
         ["hyprctl", "dispatch", f'hl.dsp.focus({{ window = "address:{addr}" }})'],
-        capture_output=True, text=True, timeout=2, check=False,
+        capture_output=True,
+        text=True,
+        timeout=2,
+        check=False,
     )
     if r.returncode != 0 or "invalid" in (r.stdout + r.stderr).lower():
         subprocess.run(
             ["hyprctl", "dispatch", "focuswindow", f"address:{addr}"],
-            capture_output=True, timeout=2, check=False,
+            capture_output=True,
+            timeout=2,
+            check=False,
         )
 
 
-def _wl_copy_nonblocking(text: str, env: dict[str, str]) -> bool:
-    """Copie un texte dans le presse-papiers Wayland sans jamais bloquer."""
+def _wl_copy_nonblocking(text: str, env: dict[str, str], wait_s: float = 0.045) -> bool:
+    """Copie un texte dans le presse-papiers Wayland sans bloquer."""
     if not shutil.which("wl-copy"):
         return False
     try:
@@ -279,7 +338,8 @@ def _wl_copy_nonblocking(text: str, env: dict[str, str]) -> bool:
                     proc.stdin.close()
                 except OSError:
                     pass
-        time.sleep(0.06)
+        if wait_s > 0:
+            time.sleep(wait_s)
         return True
     except OSError:
         return False
@@ -302,55 +362,122 @@ def _wl_paste_text(env: dict[str, str]) -> str | None:
         return None
 
 
-def _paste_via_clipboard(text: str, is_terminal: bool, env: dict[str, str]) -> bool:
-    """Colle via wl-copy + ydotool (compatible Wayland, XWayland/Antigravity/Electron et terminaux)."""
-    prev_clip = _wl_paste_text(env)
-    if not _wl_copy_nonblocking(text, env):
-        return False
+def _cliphist_latest_id(env: dict[str, str]) -> int:
+    if not shutil.which("cliphist"):
+        return 0
+    try:
+        r = subprocess.run(
+            ["cliphist", "list"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+            env=env,
+        )
+        if r.returncode != 0 or not r.stdout:
+            return 0
+        first = r.stdout.splitlines()[0]
+        return int(first.split("\t", 1)[0])
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return 0
+
+
+def _cliphist_cleanup(min_id: int, injected: set[str], env: dict[str, str]) -> None:
+    """Supprime les morceaux intermédiaires de dictée de l'historique cliphist."""
+    if not min_id or not injected or not shutil.which("cliphist"):
+        return
+    try:
+        r = subprocess.run(
+            ["cliphist", "list"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+            env=env,
+        )
+        if r.returncode != 0 or not r.stdout:
+            return
+        for line in r.stdout.splitlines():
+            parts = line.split("\t", 1)
+            if len(parts) != 2:
+                continue
+            try:
+                cid = int(parts[0])
+            except ValueError:
+                continue
+            if cid <= min_id:
+                break
+            preview = parts[1].strip()
+            if any(preview == s[:100].strip() for s in injected):
+                subprocess.run(
+                    ["cliphist", "delete"],
+                    input=line + "\n",
+                    text=True,
+                    capture_output=True,
+                    timeout=1.0,
+                    check=False,
+                    env=env,
+                )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _send_paste_shortcut(is_terminal: bool, env: dict[str, str]) -> bool:
     # 29 = Ctrl gauche, 42 = Maj gauche, 47 = V
     keys = ["29:1", "42:1", "47:1", "47:0", "42:0", "29:0"] if is_terminal else ["29:1", "47:1", "47:0", "29:0"]
-    pasted = False
     if shutil.which("ydotool"):
         try:
             r = subprocess.run(
                 ["ydotool", "key", *keys],
                 capture_output=True,
-                timeout=3.0,
+                timeout=2.5,
                 check=False,
                 env=env,
             )
-            pasted = r.returncode == 0
+            if r.returncode == 0:
+                return True
         except (OSError, subprocess.TimeoutExpired):
-            pasted = False
-    if not pasted and shutil.which("wtype"):
-        wcmd = ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"] if is_terminal else ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+            pass
+    if shutil.which("wtype"):
+        wcmd = (
+            ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+            if is_terminal
+            else ["wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"]
+        )
         try:
-            r = subprocess.run(wcmd, capture_output=True, timeout=2.5, check=False, env=env)
-            pasted = r.returncode == 0
+            r = subprocess.run(wcmd, capture_output=True, timeout=2.0, check=False, env=env)
+            return r.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
-            pasted = False
+            pass
+    return False
+
+
+def _paste_via_clipboard(text: str, is_terminal: bool, env: dict[str, str]) -> bool:
+    """Colle un bloc complet via wl-copy + ydotool avec restauration du presse-papiers."""
+    prev_clip = _wl_paste_text(env)
+    if not _wl_copy_nonblocking(text, env, wait_s=0.06):
+        return False
+    pasted = _send_paste_shortcut(is_terminal=is_terminal, env=env)
     if pasted and prev_clip is not None and prev_clip != text:
         time.sleep(0.45)
-        _wl_copy_nonblocking(prev_clip, env)
+        _wl_copy_nonblocking(prev_clip, env, wait_s=0.05)
     return pasted
 
 
 def insert(text: str, window: str | dict, how: str) -> None:
+    """Insertion en bloc (compatibilité fallback & tests unitaires)."""
     env = _input_env()
     win_info = window if isinstance(window, dict) else {"address": str(window or ""), "class": "", "xwayland": False}
     addr = win_info.get("address", "")
-    time.sleep(0.26)  # laisser la goutte rendre le focus clavier
+    time.sleep(0.26)
     if addr:
         focus_window(addr)
         time.sleep(0.14)
-    # Compléter class / xwayland depuis la fenêtre effectivement focalisée
     cur = active_window_info()
     cls = (win_info.get("class") or cur.get("class") or "").lower()
     is_xwayland = bool(win_info.get("xwayland") or cur.get("xwayland"))
     is_terminal = cls in TERMINAL_CLASSES
 
-    # Sur XWayland (Antigravity, Electron, Chrome X11), wtype échoue silencieusement (rc=0) :
-    # utiliser directement le collage presse-papiers + ydotool (Ctrl+V / Ctrl+Shift+V).
     prefer_paste = how != "type" or is_xwayland or is_terminal or ("\n" in text)
     if not prefer_paste and shutil.which("wtype"):
         try:
@@ -369,148 +496,806 @@ def insert(text: str, window: str | dict, how: str) -> None:
     if _paste_via_clipboard(text, is_terminal=is_terminal, env=env):
         return
 
-    # Dernier repli : wtype direct si ydotool/wl-copy indisponibles
     if shutil.which("wtype"):
         subprocess.run(["wtype", "-d", "3", "--", text], capture_output=True, check=False, env=env)
 
 
-class Dictation:
-    def __init__(self, cfg: dict):
-        self.cfg = cfg
-        self.parts: list[str] = []
-        self.pending_tasks: list[asyncio.Task] = []
-        self.had_speech = False
-        self.last_error = ""
+def _is_pure_ascii_printable(text: str) -> bool:
+    return bool(text) and all(32 <= ord(ch) < 127 for ch in text)
 
+
+class LiveTyper:
+    """Injecteur temps réel séquentiel dans le champ actif sans voler le focus."""
+
+    def __init__(self, initial_window: dict, how: str = "type", enabled: bool = True):
+        self.enabled = enabled
+        self.how = how
+        self.initial_window = dict(initial_window or {})
+        self.env = _input_env()
+        self.is_us_kb = _active_keyboard_is_us() if enabled else False
+        self.has_wtype = bool(shutil.which("wtype"))
+        self.has_ydotool = bool(shutil.which("ydotool"))
+        self.typed_chars = 0
+        self._clip_saved = False
+        self._prev_clip: str | None = None
+        self._cliphist_start_id = 0
+        self._pasted_chunks: set[str] = set()
+        self._queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self._worker: asyncio.Task | None = None
+        self._stopped = False
+
+    def start(self) -> None:
+        if self.enabled and self._worker is None:
+            self._worker = asyncio.create_task(self._run_worker())
+
+    def enqueue(self, chunk: str) -> None:
+        if not self.enabled or self._stopped or not chunk:
+            return
+        self._queue.put_nowait(chunk)
+
+    def abort_pending(self) -> None:
+        """Vide immédiatement les morceaux en attente (sur annulation)."""
+        self._stopped = True
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+
+    def _resolve_target(self) -> tuple[bool, bool]:
+        cur = active_window_info()
+        cls = (cur.get("class") or self.initial_window.get("class") or "").lower()
+        is_xwayland = bool(cur.get("xwayland") if cur.get("address") else self.initial_window.get("xwayland"))
+        is_terminal = cls in TERMINAL_CLASSES
+        return is_xwayland, is_terminal
+
+    def _type_chunk_sync(self, chunk: str) -> bool:
+        if not chunk:
+            return False
+        is_xwayland, is_terminal = self._resolve_target()
+        has_nl = "\n" in chunk
+
+        # 1. Wayland natif (Chrome, Kitty, Nautilus, GTK, Qt…) : wtype UTF-8 direct,
+        #    zéro presse-papiers, zéro latence.
+        if self.how == "type" and not is_xwayland and self.has_wtype and not (is_terminal and has_nl):
+            try:
+                r = subprocess.run(
+                    ["wtype", "-d", "1", "--", chunk],
+                    capture_output=True,
+                    timeout=max(2.0, len(chunk) * 0.02 + 1.5),
+                    check=False,
+                    env=self.env,
+                )
+                if r.returncode == 0:
+                    self.typed_chars += len(chunk)
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        # 2. XWayland (Antigravity, Electron X11) : morceaux ASCII purs via ydotool type
+        #    (évite le presse-papiers et cliphist pour ~70 % des mots).
+        if (
+            self.how == "type"
+            and is_xwayland
+            and not is_terminal
+            and not has_nl
+            and self.is_us_kb
+            and self.has_ydotool
+            and _is_pure_ascii_printable(chunk)
+        ):
+            try:
+                r = subprocess.run(
+                    ["ydotool", "type", "-d", "2", "-H", "2", "--", chunk],
+                    capture_output=True,
+                    timeout=max(2.0, len(chunk) * 0.02 + 1.5),
+                    check=False,
+                    env=self.env,
+                )
+                if r.returncode == 0:
+                    self.typed_chars += len(chunk)
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        # 3. XWayland avec accents / Unicode ou mode paste : wl-copy + Ctrl+V
+        #    avec sauvegarde unique du presse-papiers et nettoyage cliphist en fin de session.
+        if not self._clip_saved:
+            self._clip_saved = True
+            self._prev_clip = _wl_paste_text(self.env)
+            self._cliphist_start_id = _cliphist_latest_id(self.env)
+
+        if _wl_copy_nonblocking(chunk, self.env, wait_s=0.045) and _send_paste_shortcut(
+            is_terminal=is_terminal, env=self.env
+        ):
+            self._pasted_chunks.add(chunk)
+            self.typed_chars += len(chunk)
+            # Laisser l'app XWayland lire le presse-papiers avant le morceau suivant
+            time.sleep(0.065)
+            return True
+
+        # 4. Dernier repli : wtype
+        if self.has_wtype:
+            try:
+                r = subprocess.run(
+                    ["wtype", "-d", "2", "--", chunk],
+                    capture_output=True,
+                    timeout=3.0,
+                    check=False,
+                    env=self.env,
+                )
+                if r.returncode == 0:
+                    self.typed_chars += len(chunk)
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return False
+
+    def _undo_sync(self) -> None:
+        n = min(self.typed_chars, 400)
+        if n <= 0:
+            return
+        is_xwayland, _ = self._resolve_target()
+        if not is_xwayland and self.has_wtype:
+            cmd = ["wtype", "-d", "1"]
+            for _ in range(n):
+                cmd.extend(["-k", "BackSpace"])
+            subprocess.run(cmd, capture_output=True, timeout=6.0, check=False, env=self.env)
+            self.typed_chars = 0
+            return
+        if self.has_ydotool:
+            # 14 = KEY_BACKSPACE
+            batch = 40
+            rem = n
+            while rem > 0:
+                k = min(batch, rem)
+                keys = ["14:1", "14:0"] * k
+                subprocess.run(
+                    ["ydotool", "key", "-d", "2", *keys],
+                    capture_output=True,
+                    timeout=4.0,
+                    check=False,
+                    env=self.env,
+                )
+                rem -= k
+            self.typed_chars = 0
+
+    def _cleanup_clipboard_sync(self) -> None:
+        if not self._clip_saved:
+            return
+        time.sleep(0.18)
+        if self._prev_clip is not None:
+            _wl_copy_nonblocking(self._prev_clip, self.env, wait_s=0.04)
+        _cliphist_cleanup(self._cliphist_start_id, self._pasted_chunks, self.env)
+
+    async def _run_worker(self) -> None:
+        while True:
+            item = await self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                break
+            # Coalesce les morceaux déjà en file pour réduire les appels subprocess
+            chunks = [item]
+            stop_after = False
+            while not self._queue.empty():
+                nxt = self._queue.get_nowait()
+                self._queue.task_done()
+                if nxt is None:
+                    stop_after = True
+                    break
+                chunks.append(nxt)
+            merged = "".join(chunks)
+            if merged and not self._stopped:
+                await asyncio.to_thread(self._type_chunk_sync, merged)
+            self._queue.task_done()
+            if stop_after:
+                break
+
+    async def finish(self, undo: bool = False) -> None:
+        if not self.enabled:
+            return
+        if undo:
+            self.abort_pending()
+        if self._worker is not None:
+            self._queue.put_nowait(None)
+            try:
+                await asyncio.wait_for(self._worker, timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self._worker.cancel()
+        if undo and self.typed_chars > 0:
+            await asyncio.to_thread(self._undo_sync)
+        if self._clip_saved:
+            await asyncio.to_thread(self._cleanup_clipboard_sync)
+
+
+# ── Tampon mot-à-mot & stabilisation streaming ────────────────────────────────
+
+
+class LiveWordBuffer:
+    """Assemble les fragments syllabiques en mots complets propres prêts à être tapés."""
+
+    _BOUNDARY_RE = re.compile(r"([\s,.;:!?])")
+
+    def __init__(self) -> None:
+        self.pending = ""
+        self.emitted = ""
+        self.emitted_any = False
+
+    @staticmethod
+    def _clean_fragment(frag: str) -> str:
+        frag = frag.replace("\u202f", " ").replace("\u00a0", " ")
+        frag = frag.replace("\r\n", "\n").replace("\r", "\n")
+        return frag
+
+    def _normalize_join(self, piece: str) -> str:
+        if not piece:
+            return ""
+        # Nettoyer espaces multiples internes
+        piece = re.sub(r"[ \t]{2,}", " ", piece)
+        # Supprimer les espaces au tout début avant le premier mot
+        if not self.emitted_any:
+            piece = piece.lstrip(" \t")
+            if not piece:
+                return ""
+        else:
+            # Éviter un double espace à la jonction avec ce qui a déjà été tapé
+            if self.emitted.endswith(" ") and piece.startswith(" "):
+                piece = piece.lstrip(" ")
+            # Pas d'espace parasite avant virgule ou point
+            if piece.startswith((" ,", " .")):
+                piece = piece[1:]
+        piece = re.sub(r" ([,.])", r"\1", piece)
+        return piece
+
+    def push(self, raw_delta: str) -> str:
+        """Ajoute un delta brut et retourne immédiatement les mots complets prêts à taper."""
+        frag = self._clean_fragment(raw_delta)
+        if not frag:
+            return ""
+        self.pending += frag
+        if not self.emitted_any:
+            self.pending = self.pending.lstrip(" \t")
+        if not self.pending:
+            return ""
+
+        # Trouver la dernière frontière de mot (espace ou ponctuation).
+        # Si le dernier caractère est une ponctuation (ex. "," ou "."), on peut tout libérer.
+        # Si un espace apparaît au milieu (ex. " suis en"), on libère " suis" et garde " en".
+        cut = -1
+        for i in range(len(self.pending) - 1, -1, -1):
+            ch = self.pending[i]
+            if ch in ",.;:!?\n":
+                cut = i + 1
+                break
+            if ch == " " and i > 0:
+                cut = i
+                break
+
+        if cut <= 0:
+            return ""
+
+        ready = self.pending[:cut]
+        self.pending = self.pending[cut:]
+        ready = self._normalize_join(ready)
+        if not ready:
+            return ""
+        self.emitted += ready
+        self.emitted_any = True
+        return ready
+
+    def flush(self) -> str:
+        """Libère le mot restant en tampon (sur courte pause ou en fin de dictée)."""
+        if not self.pending:
+            return ""
+        ready = self._normalize_join(self.pending)
+        self.pending = ""
+        if not ready:
+            return ""
+        self.emitted += ready
+        self.emitted_any = True
+        return ready
+
+    @property
     def full_text(self) -> str:
-        return tidy(" ".join(p for p in self.parts if p))
+        return tidy(self.emitted + self.pending)
 
-    async def _transcribe_segment(self, pcm: bytes, slot: int) -> None:
-        txt, err = await asyncio.to_thread(transcribe_pcm_sync, pcm, self.cfg)
-        if err and not txt:
-            self.last_error = err
+
+class VoskWordStabilizer:
+    """Stabilise les hypothèses partielles Vosk pour n'émettre que des mots confirmés."""
+
+    def __init__(self) -> None:
+        self._committed_words: list[str] = []
+        self._prev_partial_words: list[str] = []
+        self._emitted_any = False
+
+    def _format_words(self, words: list[str]) -> str:
+        if not words:
+            return ""
+        out = " ".join(words)
+        if not self._emitted_any:
+            out = out[0].upper() + out[1:]
+            self._emitted_any = True
+            return out
+        return " " + out
+
+    def on_partial(self, partial: str) -> str:
+        words = [w for w in partial.strip().split() if w]
+        if not words:
+            return ""
+        # Ne jamais commiter le tout dernier mot d'un partial (il peut encore changer)
+        stable_limit = max(0, len(words) - 1)
+        # Confirmer uniquement les mots identiques sur 2 partials successifs
+        lcp = 0
+        for a, b in zip(words[:stable_limit], self._prev_partial_words[:stable_limit]):
+            if a == b:
+                lcp += 1
+            else:
+                break
+        self._prev_partial_words = words
+        if lcp > len(self._committed_words):
+            new_words = words[len(self._committed_words) : lcp]
+            self._committed_words.extend(new_words)
+            return self._format_words(new_words)
+        return ""
+
+    def on_final(self, text: str) -> str:
+        words = [w for w in text.strip().split() if w]
+        # Retirer le préfixe déjà commité sur cette phrase
+        if self._committed_words:
+            # Trouver jusqu'où la phrase finale recoupe _committed_words
+            start = min(len(self._committed_words), len(words))
+            new_words = words[start:]
+        else:
+            new_words = words
+        self._committed_words = []
+        self._prev_partial_words = []
+        return self._format_words(new_words)
+
+
+def _find_vosk_model(cfg: dict) -> Path | None:
+    custom = (cfg.get("vosk_model") or "").strip()
+    if custom and Path(custom).is_dir():
+        return Path(custom)
+    for cand in VOSK_CANDIDATES:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+# ── Session de dictée temps réel ──────────────────────────────────────────────
+
+
+class RealtimeDictation:
+    """Pilote micro, moteurs streaming (Gemini Live -> Vosk -> REST) et frappe en direct."""
+
+    def __init__(self, cfg: dict, typer: LiveTyper | None = None):
+        self.cfg = cfg
+        self.typer = typer
+        self.word_buf = LiveWordBuffer()
+        self.engine = ""
+        self.had_speech = False
+        self.paused = False
+        self.last_error = ""
+        self.last_token_at = 0.0
+        self.stop_reason = ""  # "stop" | "cancel" | "undo" | "silence" | "idle" | "eof"
+        self.stop_event = asyncio.Event()
+        self._all_pcm = bytearray()
+        self._prebuffer: list[bytes] = []
+        self._connected_event = asyncio.Event()
+
+    def _on_raw_delta(self, raw_delta: str) -> None:
+        if not raw_delta or self.stop_reason in ("cancel", "undo"):
             return
-        if txt:
-            self.parts[slot] = txt
-            emit(stage="text", text=self.full_text())
+        self.last_token_at = time.monotonic()
+        ready = self.word_buf.push(raw_delta)
+        if ready and self.typer is not None:
+            self.typer.enqueue(ready)
+        emit(
+            stage="text",
+            text=self.word_buf.full_text,
+            delta=ready,
+            engine=self.engine,
+        )
 
-    def schedule_segment(self, pcm: bytes) -> None:
-        if len(pcm) < RATE // 2:
+    def _flush_pending_word(self) -> None:
+        if self.stop_reason in ("cancel", "undo"):
             return
-        slot = len(self.parts)
-        self.parts.append("")
-        task = asyncio.create_task(self._transcribe_segment(pcm, slot))
-        self.pending_tasks.append(task)
-
-    async def run(self, chunks, commands) -> str | None:
-        if not self.cfg.get("api_key"):
-            emit(stage="state", state="erreur", detail="Clé Gemini introuvable")
-            return None
-
-        emit(stage="state", state="ecoute")
-        audio_q: asyncio.Queue = asyncio.Queue()
-
-        async def pump():
-            async for c in chunks:
-                await audio_q.put(c)
-            await audio_q.put(None)
-
-        pump_task = asyncio.create_task(pump())
-        noise = 0.003
-        loud_run = 0
-        silence = 0
-        in_turn = False
-        awaiting_auto_submit = False
-        post_turn_silence = 0
-        try:
-            auto_submit_silence_ms = max(
-                END_SILENCE_MS,
-                int(self.cfg.get("auto_submit_silence_ms", 1400)),
+        ready = self.word_buf.flush()
+        if ready:
+            if self.typer is not None:
+                self.typer.enqueue(ready)
+            emit(
+                stage="text",
+                text=self.word_buf.full_text,
+                delta=ready,
+                engine=self.engine,
             )
-        except (TypeError, ValueError):
-            auto_submit_silence_ms = 1400
-        preroll: list[bytes] = []
-        turn_buf = bytearray()
-        all_buf = bytearray()
-        cancelled = False
+
+    def _emit_direct_words(self, chunk: str) -> None:
+        """Émet des mots déjà stabilisés (moteur Vosk ou REST)."""
+        if not chunk or self.stop_reason in ("cancel", "undo"):
+            return
+        self.last_token_at = time.monotonic()
+        self.word_buf.emitted += chunk
+        self.word_buf.emitted_any = True
+        if self.typer is not None:
+            self.typer.enqueue(chunk)
+        emit(
+            stage="text",
+            text=self.word_buf.full_text,
+            delta=chunk,
+            engine=self.engine,
+        )
+
+    def handle_command(self, msg: dict) -> None:
+        if msg.get("undo"):
+            self.stop_reason = "undo"
+            if self.typer is not None:
+                self.typer.abort_pending()
+            self.stop_event.set()
+        elif msg.get("cancel"):
+            self.stop_reason = "cancel"
+            if self.typer is not None:
+                self.typer.abort_pending()
+            self.stop_event.set()
+        elif msg.get("stop"):
+            if not self.stop_reason:
+                self.stop_reason = "stop"
+            self.stop_event.set()
+        elif "pause" in msg:
+            val = msg["pause"]
+            self.paused = (not self.paused) if val == "toggle" else bool(val)
+            emit(stage="state", state="pause" if self.paused else "ecoute")
+
+    async def _run_gemini_live(self, pcm_queue: asyncio.Queue) -> bool:
+        """Streaming mot-à-mot via Gemini Live (gemini-2.5-flash-native-audio)."""
+        api_key = self.cfg.get("api_key", "")
+        if not api_key:
+            self.last_error = "Clé Gemini introuvable"
+            return False
+        try:
+            from google import genai
+            from google.genai import types
+        except ImportError as exc:
+            self.last_error = f"google-genai absent : {exc}"
+            return False
+
+        lang = self.cfg.get("language", "fr-FR")
+        models = self.cfg.get("live_models") or LIVE_MODELS
+        live_cfg = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            system_instruction=(
+                f"Tu es un microphone passif de dictée vocale (langue : {lang}). "
+                "Ne réponds jamais à l'utilisateur, reste totalement silencieux. "
+                "Termes fréquents : Abdoul, Codex, Claude, Copilot, OpenCode, Antigravity, AGY, "
+                "Hyprland, Caelestia, Ano Shell, ANO-GPT, Kitty, Flutter, GitHub, Katana."
+            ),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            context_window_compression=types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            ),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(disabled=True)
+            ),
+        )
+
+        client = genai.Client(api_key=api_key, http_options={"api_version": "v1alpha"})
+        word_flush_s = max(0.15, float(self.cfg.get("word_flush_ms", 300)) / 1000.0)
+
+        for model in models:
+            try:
+                async with asyncio.timeout(5.0):
+                    cm = client.aio.live.connect(model=model, config=live_cfg)
+                    session = await cm.__aenter__()
+            except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                self.last_error = f"{model}: {str(exc)[:120]}"
+                continue
+            except Exception as exc:  # noqa: BLE001 - erreurs réseau/API SDK hétérogènes
+                self.last_error = f"{model}: {str(exc)[:120]}"
+                continue
+
+            self.engine = "gemini-live"
+            self._connected_event.set()
+            emit(stage="engine", engine=self.engine, model=model)
+            emit(stage="state", state="pause" if self.paused else "ecoute")
+
+            try:
+                await session.send_realtime_input(activity_start=types.ActivityStart())
+
+                async def recv_loop(sess=session) -> None:
+                    while True:
+                        async for msg in sess.receive():
+                            sc = msg.server_content
+                            if sc and sc.input_transcription and sc.input_transcription.text:
+                                self._on_raw_delta(sc.input_transcription.text)
+
+                async def flush_loop() -> None:
+                    while not self.stop_event.is_set():
+                        await asyncio.sleep(0.12)
+                        if (
+                            self.word_buf.pending
+                            and self.last_token_at > 0
+                            and (time.monotonic() - self.last_token_at) >= word_flush_s
+                        ):
+                            self._flush_pending_word()
+
+                recv_task = asyncio.create_task(recv_loop())
+                flush_task = asyncio.create_task(flush_loop())
+                silence_chunk = b"\0" * CHUNK
+
+                try:
+                    # 1. Vider le pré-tampon capté pendant le handshake (zéro mot perdu)
+                    while self._prebuffer:
+                        pre = self._prebuffer.pop(0)
+                        await session.send_realtime_input(
+                            audio=types.Blob(data=pre, mime_type=f"audio/pcm;rate={RATE}")
+                        )
+
+                    # 2. Streamer le micro en continu
+                    while not self.stop_event.is_set():
+                        get_task = asyncio.create_task(pcm_queue.get())
+                        stop_task = asyncio.create_task(self.stop_event.wait())
+                        done, pending = await asyncio.wait(
+                            {get_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for t in pending:
+                            t.cancel()
+                        if get_task not in done:
+                            break
+                        pcm = get_task.result()
+                        if pcm is None:
+                            if not self.stop_reason:
+                                self.stop_reason = "eof"
+                            self.stop_event.set()
+                            break
+                        if self.paused:
+                            continue
+                        await session.send_realtime_input(
+                            audio=types.Blob(data=pcm, mime_type=f"audio/pcm;rate={RATE}")
+                        )
+
+                    # 3. Fin propre : si pas annulé, pousser un court silence + fin de flux
+                    #    pour récupérer les 1-2 derniers mots sans attendre longtemps.
+                    if self.stop_reason not in ("cancel", "undo"):
+                        emit(stage="state", state="fin")
+                        for _ in range(5):
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=silence_chunk, mime_type=f"audio/pcm;rate={RATE}")
+                            )
+                            await asyncio.sleep(0.05)
+                        with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                            await session.send_realtime_input(activity_end=types.ActivityEnd())
+                            await session.send_realtime_input(audio_stream_end=True)
+                        # Attendre la queue de tokens (max 1.2 s, sort dès 0.40 s sans token)
+                        deadline = time.monotonic() + 1.25
+                        while time.monotonic() < deadline:
+                            if recv_task.done():
+                                break
+                            if self.last_token_at > 0 and (time.monotonic() - self.last_token_at) >= 0.42:
+                                break
+                            await asyncio.sleep(0.05)
+                        self._flush_pending_word()
+                finally:
+                    flush_task.cancel()
+                    recv_task.cancel()
+                    for t in (flush_task, recv_task):
+                        with contextlib.suppress(asyncio.CancelledError, OSError, RuntimeError, TimeoutError):
+                            await t
+            finally:
+                with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                    await cm.__aexit__(None, None, None)
+            return True
+
+        return False
+
+    async def _run_vosk_local(self, pcm_queue: asyncio.Queue) -> bool:
+        """Repli temps réel 100 % local (hors-ligne) avec Vosk streaming."""
+        model_dir = _find_vosk_model(self.cfg)
+        if not model_dir:
+            return False
+        try:
+            import vosk
+        except ImportError:
+            return False
+
+        vosk.SetLogLevel(-1)
+        try:
+            model = await asyncio.to_thread(vosk.Model, str(model_dir))
+            rec = vosk.KaldiRecognizer(model, RATE)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.last_error = f"Vosk: {exc}"
+            return False
+
+        self.engine = "vosk-local"
+        self._connected_event.set()
+        emit(stage="engine", engine=self.engine, model=model_dir.name)
+        emit(stage="state", state="pause" if self.paused else "ecoute")
+
+        stab = VoskWordStabilizer()
+
+        def feed(pcm: bytes) -> str:
+            if rec.AcceptWaveform(pcm):
+                res = json.loads(rec.Result()).get("text", "")
+                return stab.on_final(res)
+            part = json.loads(rec.PartialResult()).get("partial", "")
+            return stab.on_partial(part)
+
+        # Vider le pré-tampon
+        while self._prebuffer and not self.stop_event.is_set():
+            pre = self._prebuffer.pop(0)
+            delta = await asyncio.to_thread(feed, pre)
+            if delta:
+                self._emit_direct_words(delta)
+
+        while not self.stop_event.is_set():
+            get_task = asyncio.create_task(pcm_queue.get())
+            stop_task = asyncio.create_task(self.stop_event.wait())
+            done, pending = await asyncio.wait(
+                {get_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for t in pending:
+                t.cancel()
+            if get_task not in done:
+                break
+            pcm = get_task.result()
+            if pcm is None:
+                if not self.stop_reason:
+                    self.stop_reason = "eof"
+                self.stop_event.set()
+                break
+            if self.paused:
+                continue
+            delta = await asyncio.to_thread(feed, pcm)
+            if delta:
+                self._emit_direct_words(delta)
+
+        if self.stop_reason not in ("cancel", "undo"):
+            emit(stage="state", state="fin")
+            fin = json.loads(rec.FinalResult()).get("text", "")
+            tail = stab.on_final(fin)
+            if tail:
+                self._emit_direct_words(tail)
+        return True
+
+    async def run(self, chunks) -> str | None:
+        emit(stage="state", state="connexion")
+        if self.typer is not None:
+            self.typer.start()
+
+        pcm_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
 
         try:
-            while True:
-                if commands.done():
-                    break
-                get = asyncio.create_task(audio_q.get())
-                await asyncio.wait({get, commands}, return_when=asyncio.FIRST_COMPLETED)
-                if not get.done():
-                    get.cancel()
-                    break
-                pcm = get.result()
-                if pcm is None:
-                    break
-                if len(all_buf) < RATE * 2 * 45:  # plafond 45 s de sécurité
-                    all_buf.extend(pcm)
-                rms = pcm16_rms_int(pcm) / 32768.0
-                emit(stage="level", v=round(min(1.0, rms * 14.0), 3))
-                # Seuil sensible et adaptatif (capte même un micro portable calme)
-                loud = rms > max(0.0040, noise * 2.1)
-                if not in_turn:
-                    # Une phrase a été reconnue : si le silence se prolonge, la dictée
-                    # se termine seule et colle le texte. Une reprise de voix annule la
-                    # fermeture afin de ne pas couper une hésitation naturelle.
-                    if awaiting_auto_submit:
-                        if loud:
-                            awaiting_auto_submit = False
-                            post_turn_silence = 0
+            auto_stop_ms = int(self.cfg.get("auto_stop_silence_ms", 4500))
+        except (TypeError, ValueError):
+            auto_stop_ms = 4500
+        try:
+            idle_timeout_ms = int(self.cfg.get("idle_timeout_ms", 15000))
+        except (TypeError, ValueError):
+            idle_timeout_ms = 15000
+
+        async def pump_audio() -> None:
+            noise = 0.003
+            loud_run = 0
+            speaking = False
+            silence_ms = 0
+            idle_ms = 0
+            last_hint_sent = 0.0
+
+            try:
+                async for pcm in chunks:
+                    if self.stop_event.is_set():
+                        break
+                    if not self.paused:
+                        if len(self._all_pcm) < RATE * 2 * 60:
+                            self._all_pcm.extend(pcm)
+                        if not self._connected_event.is_set():
+                            # Pré-tampon borné à ~6 s pendant la connexion
+                            self._prebuffer.append(pcm)
+                            if len(self._prebuffer) > (6000 // CHUNK_MS):
+                                self._prebuffer.pop(0)
                         else:
-                            post_turn_silence += CHUNK_MS
-                            if post_turn_silence + END_SILENCE_MS >= auto_submit_silence_ms:
-                                break
-                    if not loud:
+                            await pcm_queue.put(pcm)
+
+                    rms = pcm16_rms_int(pcm) / 32768.0
+                    emit(stage="level", v=0.0 if self.paused else round(min(1.0, rms * 14.0), 3))
+
+                    if self.paused:
+                        silence_ms = 0
+                        idle_ms = 0
+                        continue
+
+                    loud = rms > max(0.0040, noise * 2.15)
+                    if loud:
+                        loud_run += 1
+                        silence_ms = 0
+                        idle_ms = 0
+                        if last_hint_sent > 0:
+                            last_hint_sent = 0.0
+                            emit(stage="silence", progress=0.0)
+                        if loud_run >= 2 and not speaking:
+                            speaking = True
+                            self.had_speech = True
+                            if self._connected_event.is_set():
+                                emit(stage="state", state="parole")
+                    else:
+                        loud_run = 0
                         noise = noise * 0.94 + rms * 0.06
-                    preroll = (preroll + [pcm])[-PREROLL:]
-                    loud_run = loud_run + 1 if loud else 0
-                    if loud_run >= 2:
-                        in_turn = True
-                        self.had_speech = True
-                        turn_buf = bytearray(b"".join(preroll))
-                        preroll = []
-                        silence = 0
-                        emit(stage="state", state="parole")
-                    continue
+                        if speaking:
+                            silence_ms += CHUNK_MS
+                            if silence_ms >= 500:
+                                speaking = False
+                                if self._connected_event.is_set():
+                                    emit(stage="state", state="ecoute")
+                        elif self.had_speech:
+                            silence_ms += CHUNK_MS
+                            if auto_stop_ms > 0 and self._connected_event.is_set():
+                                if silence_ms >= SILENCE_HINT_MS:
+                                    span = max(300, auto_stop_ms - SILENCE_HINT_MS)
+                                    prog = min(1.0, (silence_ms - SILENCE_HINT_MS) / span)
+                                    if abs(prog - last_hint_sent) >= 0.04 or prog >= 1.0:
+                                        last_hint_sent = prog
+                                        emit(stage="silence", progress=round(prog, 2))
+                                if silence_ms >= auto_stop_ms:
+                                    self.stop_reason = "silence"
+                                    self.stop_event.set()
+                                    break
+                        else:
+                            idle_ms += CHUNK_MS
+                            if idle_timeout_ms > 0 and idle_ms >= idle_timeout_ms:
+                                self.stop_reason = "idle"
+                                self.stop_event.set()
+                                break
+            finally:
+                await pcm_queue.put(None)
 
-                turn_buf.extend(pcm)
-                silence = 0 if loud else silence + CHUNK_MS
-                ended_by_silence = silence >= END_SILENCE_MS
-                if ended_by_silence or len(turn_buf) >= RATE * 2 * (MAX_TURN_MS // 1000):
-                    self.schedule_segment(bytes(turn_buf))
-                    turn_buf = bytearray()
-                    in_turn = False
-                    loud_run = 0
-                    silence = 0
-                    awaiting_auto_submit = ended_by_silence
-                    post_turn_silence = 0
-                    emit(stage="state", state="ecoute")
-
-            cmd = commands.result() if commands.done() else "stop"
-            cancelled = cmd == "cancel"
-            if not cancelled:
-                emit(stage="state", state="fin")
-                if len(turn_buf) >= RATE // 2:
-                    self.schedule_segment(bytes(turn_buf))
-                if self.pending_tasks:
-                    await asyncio.gather(*self.pending_tasks, return_exceptions=True)
-                # Filet de sécurité : si le VAD n'a pas déclenché mais de l'audio a été capté, on transcrit tout
-                if not self.full_text() and len(all_buf) >= RATE:
-                    txt, err = await asyncio.to_thread(transcribe_pcm_sync, bytes(all_buf), self.cfg)
+        pump_task = asyncio.create_task(pump_audio())
+        ok = False
+        try:
+            ok = await self._run_gemini_live(pcm_queue)
+            if not ok and not self.stop_event.is_set():
+                ok = await self._run_vosk_local(pcm_queue)
+            if not ok and not self.stop_event.is_set():
+                # Repli ultime REST si ni Live ni Vosk n'ont pu démarrer
+                self.engine = "gemini-rest"
+                self._connected_event.set()
+                emit(stage="engine", engine=self.engine)
+                emit(stage="state", state="ecoute")
+                await self.stop_event.wait()
+                if self.stop_reason not in ("cancel", "undo") and len(self._all_pcm) >= RATE:
+                    emit(stage="state", state="fin")
+                    txt, err = await asyncio.to_thread(transcribe_pcm_sync, bytes(self._all_pcm), self.cfg)
                     if txt:
-                        self.parts = [txt]
-                        emit(stage="text", text=self.full_text())
+                        self._emit_direct_words(txt)
                     elif err:
                         self.last_error = err
-                if not self.full_text() and self.last_error:
-                    emit(stage="state", state="erreur", detail=self.last_error)
+
+            # Filet de sécurité : si Live connecté mais 0 texte capté malgré de la parole,
+            # retenter une passe REST sur l'audio complet.
+            if (
+                self.stop_reason not in ("cancel", "undo")
+                and not self.word_buf.full_text
+                and self.had_speech
+                and len(self._all_pcm) >= RATE
+            ):
+                txt, err = await asyncio.to_thread(transcribe_pcm_sync, bytes(self._all_pcm), self.cfg)
+                if txt:
+                    self._emit_direct_words(txt)
+                elif err and not self.last_error:
+                    self.last_error = err
+
+            if not self.word_buf.full_text and self.last_error and self.stop_reason not in ("cancel", "undo"):
+                emit(stage="state", state="erreur", detail=self.last_error)
         finally:
+            self.stop_event.set()
             pump_task.cancel()
-        return None if cancelled else self.full_text()
+            with contextlib.suppress(asyncio.CancelledError, OSError, RuntimeError):
+                await pump_task
+            if self.typer is not None:
+                await self.typer.finish(undo=(self.stop_reason == "undo"))
+
+        if self.stop_reason in ("cancel", "undo"):
+            return None
+        return self.word_buf.full_text
 
 
 async def mic_chunks(proc):
@@ -521,66 +1306,104 @@ async def mic_chunks(proc):
         yield data
 
 
-async def file_chunks(path: str):
+async def file_chunks(path: str, realtime: bool = True):
     with wave.open(path) as w:
         pcm = w.readframes(w.getnframes())
         if w.getframerate() != RATE or w.getnchannels() != 1:
+            if audioop is None:
+                raise RuntimeError("Le fichier WAV de test doit être en 16 kHz mono PCM16.")
             pcm, _ = audioop.ratecv(
                 audioop.tomono(pcm, 2, 0.5, 0.5) if w.getnchannels() == 2 else pcm,
-                2, 1, w.getframerate(), RATE, None,
+                2,
+                1,
+                w.getframerate(),
+                RATE,
+                None,
             )
     pcm += b"\0" * (RATE * 2)
+    delay = (CHUNK_MS / 1000.0) if realtime else 0.01
     for i in range(0, len(pcm) - CHUNK + 1, CHUNK):
         yield pcm[i : i + CHUNK]
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(delay)
 
 
-async def stdin_commands() -> str:
+async def stdin_listener(session: RealtimeDictation) -> None:
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     while True:
         line = await reader.readline()
         if not line:
-            return "stop"
+            session.handle_command({"stop": True})
+            return
         try:
             msg = json.loads(line)
         except ValueError:
             continue
-        if msg.get("cancel"):
-            return "cancel"
-        if msg.get("stop"):
-            return "stop"
+        if isinstance(msg, dict):
+            session.handle_command(msg)
+            if session.stop_event.is_set():
+                return
 
 
 async def main() -> int:
     cfg = load_config()
-    dict_ = Dictation(cfg)
     args = sys.argv[1:]
     stdout_only = "--stdout-only" in args
+    force_vosk = "--local" in args
+    if force_vosk:
+        cfg["api_key"] = ""
+
     if "--file" in args:
         idx = args.index("--file")
         if idx + 1 >= len(args):
             return 2
-        never = asyncio.get_running_loop().create_future()
-        text = await dict_.run(file_chunks(args[idx + 1]), never)
-        print("RÉSULTAT :", text or "")
+        session = RealtimeDictation(cfg, typer=None)
+        text = await session.run(file_chunks(args[idx + 1], realtime=True))
+        print(f"RÉSULTAT ({session.engine}) :", text or "")
         return 0
 
+    live_type = bool(cfg.get("live_type", True)) and not stdout_only
     win_info = {"address": "", "class": "", "xwayland": False} if stdout_only else active_window_info()
+
     if shutil.which("pw-cat"):
         rec_cmd = [
-            "pw-cat", "--record", "--raw", "--rate", str(RATE), "--channels", "1", "--format", "s16",
-            "--latency", f"{CHUNK_MS}ms", "--media-role", "Communication", "-",
+            "pw-cat",
+            "--record",
+            "--raw",
+            "--rate",
+            str(RATE),
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--latency",
+            f"{CHUNK_MS}ms",
+            "--media-role",
+            "Communication",
+            "-",
         ]
     else:
         rec_cmd = [
-            "pw-record", "--raw", "--rate", str(RATE), "--channels", "1", "--format", "s16",
-            "--latency", f"{CHUNK_MS}ms", "--media-role", "Communication", "-",
+            "pw-record",
+            "--raw",
+            "--rate",
+            str(RATE),
+            "--channels",
+            "1",
+            "--format",
+            "s16",
+            "--latency",
+            f"{CHUNK_MS}ms",
+            "--media-role",
+            "Communication",
+            "-",
         ]
+
     rec = await asyncio.create_subprocess_exec(
         *rec_cmd,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
 
     async def chunks():
@@ -590,15 +1413,25 @@ async def main() -> int:
         except asyncio.IncompleteReadError:
             return
 
-    commands = asyncio.create_task(stdin_commands())
+    typer = LiveTyper(win_info, how=cfg.get("insert", "type"), enabled=live_type)
+    session = RealtimeDictation(cfg, typer=typer)
+    cmd_task = asyncio.create_task(stdin_listener(session))
     try:
-        text = await dict_.run(chunks(), commands)
+        text = await session.run(chunks())
     finally:
+        cmd_task.cancel()
         if rec.returncode is None:
             rec.terminate()
-    emit(stage="done", text=text or "")
-    if text and not stdout_only:
-        insert(text, win_info, cfg["insert"])
+
+    emit(
+        stage="done",
+        text=text or "",
+        live_typed=live_type,
+        typed_chars=typer.typed_chars,
+        engine=session.engine,
+    )
+    if text and not stdout_only and not live_type:
+        insert(text, win_info, cfg.get("insert", "type"))
     return 0
 
 

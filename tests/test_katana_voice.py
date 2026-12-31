@@ -859,6 +859,84 @@ def test_dictate_raw_and_xwayland_insert(monkeypatch):
     assert calls == [("echo ok", True)]
 
 
+def test_dictate_live_word_buffer_and_vosk_stabilizer():
+    """Vérifie le tampon mot-à-mot streaming et la stabilisation locale Vosk."""
+    dict_path = ROOT / "bin" / "ano-dictate"
+    loader = importlib.machinery.SourceFileLoader("ano_dictate_live_test", str(dict_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    dmod = importlib.util.module_from_spec(spec)
+    loader.exec_module(dmod)
+
+    buf = dmod.LiveWordBuffer()
+    emitted = []
+    for frag in [" Bonjo", "ur", ",", " je", " sui", "s en", " train", " de", " te", "ster."]:
+        chunk = buf.push(frag)
+        if chunk:
+            emitted.append(chunk)
+    tail = buf.flush()
+    if tail:
+        emitted.append(tail)
+
+    assert len(emitted) >= 6
+    assert "".join(emitted) == "Bonjour, je suis en train de tester."
+    assert buf.full_text == "Bonjour, je suis en train de tester."
+
+    stab = dmod.VoskWordStabilizer()
+    assert stab.on_partial("bonjour je") == ""
+    assert stab.on_partial("bonjour je suis") == "Bonjour je"
+    assert stab.on_partial("bonjour je suis en") == " suis"
+    assert stab.on_final("bonjour je suis en train") == " en train"
+
+
+def test_dictate_live_typer_routing(monkeypatch):
+    """Vérifie le routage Wayland (wtype) vs XWayland ASCII (ydotool) vs XWayland Unicode (clipboard)."""
+    dict_path = ROOT / "bin" / "ano-dictate"
+    loader = importlib.machinery.SourceFileLoader("ano_dictate_typer_test", str(dict_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    dmod = importlib.util.module_from_spec(spec)
+    loader.exec_module(dmod)
+
+    ran = []
+
+    class FakeProc:
+        returncode = 0
+
+    def fake_run(cmd, **_kw):
+        ran.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(dmod.subprocess, "run", fake_run)
+    monkeypatch.setattr(dmod.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(dmod, "_active_keyboard_is_us", lambda: True)
+    monkeypatch.setattr(dmod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(dmod, "_wl_paste_text", lambda _env: "ancien")
+    monkeypatch.setattr(dmod, "_cliphist_latest_id", lambda _env: 100)
+    pasted = []
+    monkeypatch.setattr(dmod, "_wl_copy_nonblocking", lambda text, _env, wait_s=0: pasted.append(text) or True)
+    monkeypatch.setattr(dmod, "_send_paste_shortcut", lambda is_terminal, env: True)
+
+    # 1. Wayland natif -> wtype directement (UTF-8 complet, zéro presse-papiers)
+    monkeypatch.setattr(dmod, "active_window_info", lambda: {"address": "0x1", "class": "google-chrome", "xwayland": False})
+    typer = dmod.LiveTyper({"address": "0x1", "class": "google-chrome", "xwayland": False}, enabled=True)
+    assert typer._type_chunk_sync("dictée ") is True
+    assert ran[-1][:3] == ["wtype", "-d", "1"]
+    assert not pasted
+
+    # 2. XWayland ASCII pur -> ydotool type (zéro presse-papiers)
+    monkeypatch.setattr(dmod, "active_window_info", lambda: {"address": "0x2", "class": "antigravity-app", "xwayland": True})
+    typer2 = dmod.LiveTyper({"address": "0x2", "class": "antigravity-app", "xwayland": True}, enabled=True)
+    assert typer2._type_chunk_sync("Bonjour ") is True
+    assert ran[-1][:2] == ["ydotool", "type"]
+    assert not pasted
+
+    # 3. XWayland Unicode -> wl-copy + Ctrl+V sans polluer le presse-papiers
+    assert typer2._type_chunk_sync("dictée ") is True
+    assert pasted == ["dictée "]
+    assert typer2.typed_chars == len("Bonjour ") + len("dictée ")
+
+
 def test_agentos_qml_voice_scene_no_overlap():
     """Vérifie que les 4 vues AgentOS se masquent quand la scène vocale est ouverte."""
     qml = (ROOT / "shell/modules/spotlight/AgentOS.qml").read_text(encoding="utf-8")
